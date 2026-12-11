@@ -108,6 +108,40 @@ const STEPS: string[] = [
   `
   ALTER TABLE machines ADD COLUMN alerted_at timestamptz;
   `,
+  // 3: the central record. Each machine's entries, checked link by link and signature by signature.
+  `
+  ALTER TABLE machines ADD COLUMN record_key text;
+  ALTER TABLE machines ADD COLUMN record_generation integer NOT NULL DEFAULT 1;
+  ALTER TABLE machines ADD COLUMN record_acked bigint NOT NULL DEFAULT 0;
+  ALTER TABLE machines ADD COLUMN record_hash text;
+  ALTER TABLE machines ADD COLUMN record_signed boolean NOT NULL DEFAULT false;
+  ALTER TABLE machines ADD COLUMN record_problem text;
+  ALTER TABLE machines ADD COLUMN record_alerted boolean NOT NULL DEFAULT false;
+  CREATE TABLE record_entries (
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    machine_id text NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+    generation integer NOT NULL,
+    seq bigint NOT NULL,
+    ts timestamptz NOT NULL,
+    agent text NOT NULL,
+    session_id text,
+    cwd text,
+    tool text NOT NULL,
+    input text NOT NULL,
+    tier text NOT NULL,
+    decision text NOT NULL,
+    rules text NOT NULL,
+    summary text NOT NULL,
+    prev_hash text NOT NULL,
+    hash text NOT NULL,
+    sig text,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', tool || ' ' || agent || ' ' || coalesce(cwd, '') || ' ' || summary || ' ' || input)) STORED,
+    PRIMARY KEY (machine_id, generation, seq)
+  );
+  CREATE INDEX record_org_ts ON record_entries (org_id, ts DESC);
+  CREATE INDEX record_tsv ON record_entries USING gin (tsv);
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

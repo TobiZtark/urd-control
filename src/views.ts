@@ -30,6 +30,7 @@ export interface Frame {
 const NAV: Array<{ path: string; label: string; roles: Role[] }> = [
   { path: "/", label: "Overview", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/machines", label: "Machines", roles: ["owner", "admin", "approver", "viewer", "member"] },
+  { path: "/record", label: "Record", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/people", label: "People", roles: ["owner", "admin"] },
   { path: "/settings", label: "Settings", roles: ["owner", "admin"] },
   { path: "/audit", label: "Activity", roles: ["owner", "admin"] },

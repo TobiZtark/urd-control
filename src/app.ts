@@ -15,6 +15,7 @@ import type { Mailer } from "./mail.js";
 import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedIn } from "./oidc.js";
 import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
 import { machineApi } from "./machines.js";
+import { recordApi } from "./record.js";
 
 export interface OrgSettings {
   /** Google Workspace domains whose people may enrol themselves. */
@@ -490,8 +491,8 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
   // --- Machines ---
   r.get("/machines", guard("member", async (req, s) => {
     const mine = s.role === "member";
-    const rows = await db.query<{ id: string; hostname: string; os: string; urd_version: string; last_seen: string | null; enrolled_at: string; revoked_at: string | null; status: Record<string, unknown>; email: string | null }>(
-      `SELECT m.id, m.hostname, m.os, m.urd_version, m.last_seen, m.enrolled_at, m.revoked_at, m.status, u.email
+    const rows = await db.query<{ id: string; hostname: string; os: string; urd_version: string; last_seen: string | null; enrolled_at: string; revoked_at: string | null; status: Record<string, unknown>; email: string | null; record_acked: string; record_problem: string | null }>(
+      `SELECT m.id, m.hostname, m.os, m.urd_version, m.last_seen, m.enrolled_at, m.revoked_at, m.status, u.email, m.record_acked, m.record_problem
          FROM machines m LEFT JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 ${mine ? "AND m.user_id = $2" : ""}
         ORDER BY m.revoked_at IS NOT NULL, m.last_seen DESC NULLS LAST`,
       mine ? [s.org.id, s.user.id] : [s.org.id],
@@ -513,7 +514,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
           ${rows.length
             ? rows.map((m) => html`<tr>
               <td>${m.hostname}<small>${m.os}</small></td>
-              <td>${health(m)}${statusLine(m.status)}</td>
+              <td>${health(m)}${statusLine(m.status)}${recordLine(m)}</td>
               <td>${when(m.last_seen)}</td>
               <td>${m.urd_version || "?"}</td>
               ${mine ? "" : html`<td>${m.email ?? "?"}</td>`}
@@ -591,10 +592,112 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     );
   }));
 
+  // --- The central record: search across every machine ---
+  /** The filters on the record page, as SQL. Members only ever see their own machines. */
+  const recordQuery = (q: URLSearchParams, s: Session & { org: Org; role: Role }) => {
+    const where = ["e.org_id = $1"];
+    const args: unknown[] = [s.org.id];
+    const add = (sql: string, v: unknown) => (args.push(v), where.push(sql.replace("?", `$${args.length}`)));
+    if (s.role === "member") add("m.user_id = ?", s.user.id);
+    const text = (q.get("q") ?? "").trim().slice(0, 200);
+    if (text) add("e.tsv @@ plainto_tsquery('simple', ?)", text);
+    if (q.get("machine")) add("e.machine_id = ?", q.get("machine"));
+    if (q.get("agent")) add("e.agent = ?", q.get("agent"));
+    const result = q.get("result");
+    if (result === "blocked") where.push("e.decision = 'deny'");
+    else if (result === "asked") where.push("e.decision = 'ask'");
+    if (q.get("since")) {
+      const d = { day: "1 day", week: "7 days", month: "30 days" }[q.get("since")!];
+      if (d) where.push(`e.ts > now() - interval '${d}'`);
+    }
+    return { where: where.join(" AND "), args };
+  };
+  const RESULT: Record<string, string> = { deny: "Blocked", ask: "Asked", pass: "Allowed", allow: "Allowed", recorded: "Noted", ran: "Ran" };
+  const whatOf = (input: string) => {
+    try {
+      const i = JSON.parse(input) as Record<string, unknown>;
+      return String(i.command ?? i.file_path ?? i.notebook_path ?? i.path ?? i.url ?? "");
+    } catch {
+      return "";
+    }
+  };
+
+  r.get("/record", guard("member", async (req, s) => {
+    const { where, args } = recordQuery(req.query, s);
+    const before = Number(req.query.get("before") ?? 0);
+    const rows = await db.query<{ machine_id: string; hostname: string; email: string | null; seq: string; ts: string; agent: string; cwd: string | null; tool: string; input: string; tier: string; decision: string; summary: string }>(
+      `SELECT e.machine_id, m.hostname, u.email, e.seq, e.ts, e.agent, e.cwd, e.tool, e.input, e.tier, e.decision, e.summary
+         FROM record_entries e JOIN machines m ON m.id = e.machine_id LEFT JOIN users u ON u.id = m.user_id
+        WHERE ${where} ${before ? `AND e.ts < to_timestamp($${args.length + 1} / 1000.0)` : ""}
+        ORDER BY e.ts DESC LIMIT 100`,
+      before ? [...args, before] : args,
+    );
+    const machines = await db.query<{ id: string; hostname: string }>(`SELECT id, hostname FROM machines WHERE org_id = $1 ${s.role === "member" ? "AND user_id = $2" : ""} ORDER BY hostname`, s.role === "member" ? [s.org.id, s.user.id] : [s.org.id]);
+    const agents = await db.query<{ agent: string }>("SELECT DISTINCT agent FROM record_entries WHERE org_id = $1 ORDER BY agent LIMIT 50", [s.org.id]);
+    const keep = new URLSearchParams(req.query);
+    keep.delete("before");
+    const older = rows.length === 100 ? `/record?${new URLSearchParams({ ...Object.fromEntries(keep), before: String(Date.parse(rows[rows.length - 1]!.ts)) })}` : null;
+    const sel = (name: string, v: string) => (req.query.get(name) === v ? html`selected` : "");
+    return page(
+      layout(
+        frame(s, "Record", "/record"),
+        html`<div class="head"><div><h1>Record</h1><p class="lede">What agents did on ${s.role === "member" ? "your machines" : `${s.org.name}'s machines`}, as each machine recorded it. Every entry here was checked against its machine's signature.</p></div>
+          <a class="btn" href="/record.csv?${keep.toString()}">Download CSV</a></div>
+        <form class="card row" method="get" action="/record" role="search">
+          <label style="flex:2 1 260px">Search<input type="text" name="q" value="${req.query.get("q") ?? ""}" placeholder="rm, .env, git push, a project…"></label>
+          <label>Machine<select name="machine"><option value="">All</option>${machines.map((m) => html`<option value="${m.id}" ${sel("machine", m.id)}>${m.hostname}</option>`)}</select></label>
+          <label>Agent<select name="agent"><option value="">All</option>${agents.map((a) => html`<option ${sel("agent", a.agent)}>${a.agent}</option>`)}</select></label>
+          <label>Result<select name="result"><option value="">All</option><option value="blocked" ${sel("result", "blocked")}>Blocked</option><option value="asked" ${sel("result", "asked")}>Asked</option></select></label>
+          <label>When<select name="since"><option value="">Any time</option><option value="day" ${sel("since", "day")}>Last day</option><option value="week" ${sel("since", "week")}>Last 7 days</option><option value="month" ${sel("since", "month")}>Last 30 days</option></select></label>
+          <button class="btn go" type="submit">Search</button>
+        </form>
+        <table style="margin-top:20px"><thead><tr><th>When</th><th>Machine</th><th>Agent</th><th>What happened</th><th>Result</th></tr></thead><tbody>
+        ${rows.length
+          ? rows.map((e) => html`<tr>
+              <td>${when(e.ts)}<small>#${e.seq}</small></td>
+              <td>${e.hostname}<small>${e.email ?? ""}</small></td>
+              <td>${e.agent}<small>${e.cwd ? e.cwd.split("/").pop() : ""}</small></td>
+              <td>${e.summary}<small>${whatOf(e.input).slice(0, 200)}</small></td>
+              <td>${html`<span class="pill ${e.decision === "deny" ? "bad" : e.decision === "ask" ? "warn" : "off"}">${RESULT[e.decision] ?? e.decision}</span>`}</td></tr>`)
+          : html`<tr><td colspan="5" class="empty">Nothing matches. Machines send their record within a minute of each action.</td></tr>`}
+        </tbody></table>
+        ${older ? html`<p style="margin-top:16px"><a class="btn" href="${older}">Older</a></p>` : ""}`,
+      ),
+    );
+  }));
+
+  r.get("/record.csv", guard("member", async (req, s) => {
+    const { where, args } = recordQuery(req.query, s);
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT e.ts, m.hostname, u.email, e.seq, e.agent, e.session_id, e.cwd, e.tool, e.input, e.tier, e.decision, e.rules, e.summary, e.hash
+         FROM record_entries e JOIN machines m ON m.id = e.machine_id LEFT JOIN users u ON u.id = m.user_id WHERE ${where} ORDER BY e.ts DESC LIMIT 10000`,
+      args,
+    );
+    // A cell starting with = + - @ could run as a formula in a spreadsheet: quote it as text.
+    const cell = (v: unknown) => {
+      const t = v === null || v === undefined ? "" : v instanceof Date ? v.toISOString() : String(v);
+      const safe = /^[=+\-@\t\r]/.test(t) ? "'" + t : t;
+      return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+    };
+    const head = ["Time", "Machine", "Person", "Entry", "Agent", "Session", "Folder", "Tool", "What", "Risk", "Result", "Rules", "Summary", "Fingerprint"];
+    const lines = [head.join(","), ...rows.map((e) => [e.ts, e.hostname, e.email, e.seq, e.agent, e.session_id, e.cwd, e.tool, whatOf(String(e.input)), e.tier, RESULT[String(e.decision)] ?? e.decision, e.rules, e.summary, e.hash].map(cell).join(","))];
+    await audit(s.org.id, s.user.email, "record-exported", { rows: rows.length, filters: Object.fromEntries(req.query) });
+    return { status: 200, headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="urd-record-${new Date().toISOString().slice(0, 10)}.csv"`, "cache-control": "no-store" }, body: lines.join("\r\n") + "\r\n" };
+  }));
+
   // --- The machines' side ---
   machineApi(r, db, cfg, { audit });
+  recordApi(r, db, { audit });
 
   return { router: r };
+}
+
+function recordLine(m: { record_acked: string; record_problem: string | null; status: Record<string, unknown> }) {
+  if (m.record_problem) return html`<small style="color:var(--stop)">Record: ${m.record_problem}</small>`;
+  const have = Number(m.record_acked);
+  const total = typeof m.status.recordSeq === "number" ? m.status.recordSeq : null;
+  if (!have) return "";
+  return html`<small>Record: ${total && total > have ? `${have} of ${total} entries received` : `${have} entries, all checked`}</small>`;
 }
 
 function statusLine(st: Record<string, unknown>) {

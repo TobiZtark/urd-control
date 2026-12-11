@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import type { Config } from "./config.js";
 import type { Db } from "./db.js";
 import { json, type Req, type Res, type Router } from "./http.js";
+import { noteRecordKey } from "./record.js";
 
 export const HEARTBEAT_SECONDS = 60;
 /** How far a machine's clock may be from ours. */
@@ -123,7 +124,10 @@ export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: s
       "UPDATE machines SET last_seen = now(), status = $2, alerted_at = CASE WHEN $6::boolean THEN NULL ELSE alerted_at END, urd_version = COALESCE(NULLIF($3, ''), urd_version), os = COALESCE(NULLIF($4, ''), os), hostname = COALESCE(NULLIF($5, ''), hostname) WHERE id = $1",
       [machine.id, JSON.stringify(status), str(b.urdVersion, 40), str(b.os, 120), str(b.hostname, 120), status.daemon],
     );
-    return json(200, { ok: true, heartbeatSeconds: HEARTBEAT_SECONDS });
+    if (typeof b.recordKey === "string" && b.recordKey.length < 1000) await noteRecordKey(db, { id: machine.id, org_id: machine.org_id, hostname: machine.hostname }, b.recordKey, h.audit);
+    // Where to send the record from: the last entry stored here.
+    const rec = (await db.query<{ record_acked: string }>("SELECT record_acked FROM machines WHERE id = $1", [machine.id]))[0]!;
+    return json(200, { ok: true, heartbeatSeconds: HEARTBEAT_SECONDS, recordFrom: Number(rec.record_acked) });
   });
 }
 
@@ -162,5 +166,25 @@ export async function alertUnhealthy(db: Db, cfg: Config, send: (m: { to: string
       }
     }
   }
-  return rows.length;
+  // Records that didn't check out: told once per problem.
+  const broken = await db.query<{ id: string; org_id: string; org_name: string; hostname: string; record_problem: string }>(
+    `UPDATE machines m SET record_alerted = true FROM organizations o
+      WHERE o.id = m.org_id AND m.revoked_at IS NULL AND m.record_problem IS NOT NULL AND NOT m.record_alerted
+      RETURNING m.id, m.org_id, o.name AS org_name, m.hostname, m.record_problem`,
+  );
+  for (const b of broken) {
+    const admins = await db.query<{ email: string }>("SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 AND m.role IN ('owner', 'admin')", [b.org_id]);
+    for (const { email } of admins) {
+      try {
+        await send({
+          to: email,
+          subject: `Urd: ${b.hostname}'s record needs a look`,
+          text: `The record ${b.hostname} sent to ${b.org_name}'s control centre didn't check out:\n\n${b.record_problem}\n\nEntries that don't check out aren't stored. A reinstall of Urd explains a new record; anything else may mean the record on that machine was changed.\n\n${cfg.publicUrl}/machines`,
+        });
+      } catch (e) {
+        log(`alert email to ${email} failed: ${(e as Error).message}`);
+      }
+    }
+  }
+  return rows.length + broken.length;
 }

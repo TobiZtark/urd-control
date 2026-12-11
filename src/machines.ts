@@ -86,20 +86,26 @@ export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: s
     const machineId = `mch_${crypto.randomBytes(10).toString("base64url")}`;
     // One use: the token is spent in the same step that adds the machine.
     const used = await db.tx(async (t) => {
-      const row = (await t.query<{ org_id: string; user_id: string }>(
-        "UPDATE enroll_tokens SET used_at = now(), machine_id = $2 WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING org_id, user_id",
+      // A person's command works once. A cloud token works for its number of machines, until it expires or is revoked.
+      const row = (await t.query<{ org_id: string; user_id: string; cloud: boolean; label: string | null }>(
+        `UPDATE enroll_tokens SET
+            used_at = CASE WHEN uses_left IS NULL THEN now() ELSE used_at END,
+            machine_id = CASE WHEN uses_left IS NULL THEN $2 ELSE machine_id END,
+            uses_left = CASE WHEN uses_left IS NULL THEN NULL ELSE uses_left - 1 END
+          WHERE token_hash = $1 AND expires_at > now() AND revoked_at IS NULL AND ((uses_left IS NULL AND used_at IS NULL) OR uses_left > 0)
+          RETURNING org_id, user_id, uses_left IS NOT NULL AS cloud, label`,
         [sha256(token), machineId],
       ))[0];
       if (!row) return null;
       // Still a member? Removed people's commands stop working.
       if (!(await t.query("SELECT 1 FROM memberships WHERE org_id = $1 AND user_id = $2", [row.org_id, row.user_id])).length) return null;
       await t.query(
-        "INSERT INTO machines (id, org_id, user_id, hostname, os, urd_version, public_key) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        [machineId, row.org_id, row.user_id, str(b.hostname, 120) || "unnamed", str(b.os, 120), str(b.urdVersion, 40), publicKey],
+        "INSERT INTO machines (id, org_id, user_id, hostname, os, urd_version, public_key, kind, label) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        [machineId, row.org_id, row.user_id, str(b.hostname, 120) || "unnamed", str(b.os, 120), str(b.urdVersion, 40), publicKey, row.cloud ? "cloud" : "person", row.label],
       );
       return row;
     });
-    if (!used) return json(403, { error: "This command was already used, or it expired. Get a new one from the control centre." });
+    if (!used) return json(403, { error: "This command was already used, has run out, or expired. Get a new one from the control centre." });
     const org = (await db.query<{ name: string }>("SELECT name FROM organizations WHERE id = $1", [used.org_id]))[0]!;
     const who = (await db.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [used.user_id]))[0];
     await h.audit(used.org_id, who?.email ?? used.user_id, "machine-enrolled", { machine: machineId, hostname: str(b.hostname, 120) });
@@ -162,7 +168,9 @@ export async function alertUnhealthy(db: Db, cfg: Config, send: (m: { to: string
     `UPDATE machines m SET alerted_at = now()
        FROM organizations o
       WHERE o.id = m.org_id AND m.revoked_at IS NULL AND m.alerted_at IS NULL AND m.last_seen IS NOT NULL
-        AND (m.last_seen < now() - ($1 || ' minutes')::interval OR (m.status->>'daemon') = 'false')
+        -- Cloud machines come and go with scaling: going quiet, or Urd stopping as one shuts down, is normal for them.
+        AND ((m.last_seen < now() - ($1 || ' minutes')::interval AND m.kind = 'person')
+          OR ((m.status->>'daemon') = 'false' AND (m.kind = 'person' OR coalesce(m.status->>'stopping', 'false') <> 'true')))
       RETURNING m.id, m.org_id, o.name AS org_name, m.hostname, (SELECT email FROM users WHERE id = m.user_id) AS email,
                 (m.status->>'daemon') = 'false' AS stopped, m.last_seen`,
     [String(QUIET_MINUTES)],

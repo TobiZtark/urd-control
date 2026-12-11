@@ -231,6 +231,15 @@ const STEPS: string[] = [
     PRIMARY KEY (org_id, kind)
   );
   `,
+  // 8: cloud machines and servers. One enrolment token for many machines, for images and startup scripts.
+  `
+  ALTER TABLE enroll_tokens ADD COLUMN uses_left integer;
+  ALTER TABLE enroll_tokens ADD COLUMN label text;
+  ALTER TABLE enroll_tokens ADD COLUMN revoked_at timestamptz;
+  ALTER TABLE enroll_tokens ADD COLUMN id text;
+  ALTER TABLE machines ADD COLUMN kind text NOT NULL DEFAULT 'person';
+  ALTER TABLE machines ADD COLUMN label text;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

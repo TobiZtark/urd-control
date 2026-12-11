@@ -489,9 +489,82 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
           <li><b>Install Urd.</b> On a Mac with Homebrew: <pre class="cmd">brew install TobiZtark/urd/urd</pre> Or follow the steps for your system in Urd's README.</li>
           <li><b>Join this company.</b> Get a one-time command for this machine. It works once, for 24 hours.
             <form method="post" action="/install/token" style="margin-top:10px"><button class="btn go" type="submit">Get the command</button></form></li>
-        </ol>`,
+        </ol>
+        ${atLeast(s.role, "admin") ? await cloudSection(s) : ""}`,
       ),
     );
+  }));
+
+  /** Cloud machines and servers: one token for many machines, for images, startup scripts and autoscaling. */
+  const cloudSection = async (s: Session & { org: Org; role: Role }) => {
+    const tokens = await db.query<{ id: string; label: string | null; uses_left: number; expires_at: string; created_at: string; email: string; machines: number }>(
+      `SELECT t.id, t.label, t.uses_left, t.expires_at, t.created_at, u.email,
+              (SELECT count(*)::int FROM machines m WHERE m.org_id = t.org_id AND m.kind = 'cloud' AND m.label IS NOT DISTINCT FROM t.label) AS machines
+         FROM enroll_tokens t JOIN users u ON u.id = t.user_id
+        WHERE t.org_id = $1 AND t.uses_left IS NOT NULL AND t.revoked_at IS NULL AND t.expires_at > now() ORDER BY t.created_at DESC`,
+      [s.org.id],
+    );
+    return html`<div class="card stack" style="margin-top:24px">
+      <h2>Cloud machines and servers</h2>
+      <p>For virtual machines on AWS, Google Cloud or Azure, and other servers where agents run. One token joins many machines, so it can go in a machine image or a startup script. Machines it joins are listed under your name, as cloud machines. Cloud machines that go quiet aren't reported, because they come and go with scaling.</p>
+      <form class="row" method="post" action="/install/cloud-token">
+        <label style="flex:2 1 200px">Name<span class="hint">For example: build servers.</span><input type="text" name="label" maxlength="60" required></label>
+        <label>Machines<span class="hint">At most.</span><input type="text" name="uses" value="25" inputmode="numeric" pattern="[0-9]+"></label>
+        <label>Days<span class="hint">Then it stops working.</span><input type="text" name="days" value="30" inputmode="numeric" pattern="[0-9]+"></label>
+        <button class="btn go" type="submit">Make a token</button>
+      </form>
+      ${tokens.length
+        ? html`<table><thead><tr><th>Token</th><th>Machines left</th><th>Works until</th><th></th></tr></thead><tbody>
+          ${tokens.map((t) => html`<tr><td>${t.label ?? "Unnamed"}<small>by ${t.email}, ${when(t.created_at)}</small></td><td>${String(t.uses_left)}<small>${t.machines} joined</small></td><td>${new Date(t.expires_at).toISOString().slice(0, 10)}</td>
+            <td><form method="post" action="/install/cloud-token/${t.id}/revoke"><button class="btn" type="submit">Revoke</button></form></td></tr>`)}
+          </tbody></table>`
+        : ""}
+    </div>`;
+  };
+
+  r.post("/install/cloud-token", guard("admin", async (req, s) => {
+    const f = form(req);
+    const label = (f.get("label") ?? "").trim().slice(0, 60);
+    const uses = Number(f.get("uses"));
+    const days = Number(f.get("days"));
+    if (!label) return redirect("/install");
+    if (!Number.isInteger(uses) || uses < 1 || uses > 1000 || !Number.isInteger(days) || days < 1 || days > 90) {
+      return page(layout(frame(s, "Add a machine"), html`<h1>Check the numbers</h1><p class="lede">A token can join 1 to 1,000 machines and work for 1 to 90 days. <a href="/install">Back</a></p>`), 400);
+    }
+    const token = `urd_enroll_${randomToken()}`;
+    const tid = `etk_${crypto.randomBytes(8).toString("base64url")}`;
+    await db.query(
+      "INSERT INTO enroll_tokens (token_hash, org_id, user_id, expires_at, uses_left, label, id) VALUES ($1, $2, $3, now() + ($4 || ' days')::interval, $5, $6, $7)",
+      [sha256(token), s.org.id, s.user.id, String(days), uses, label, tid],
+    );
+    await audit(s.org.id, s.user.email, "cloud-token-made", { label, machines: uses, days });
+    const install = `sudo urd install --user AGENT_USER --enroll ${cfg.publicUrl} ${token}`;
+    return page(
+      layout(
+        frame(s, "Add a machine"),
+        html`<div class="head"><div><h1>Cloud token: ${label}</h1><p class="lede">It joins up to ${String(uses)} machine${uses === 1 ? "" : "s"} to ${s.org.name} within ${String(days)} day${days === 1 ? "" : "s"}. Keep it like a password: anyone with it can add a machine. It won't be shown again.</p></div></div>
+        <div class="card stack">
+          <h2>On a Linux machine with Urd installed</h2>
+          <p>Replace AGENT_USER with the account your agents run as (ubuntu, ec2-user, azureuser…). Not root: an agent running as root could switch Urd off.</p>
+          <pre class="cmd">${install}</pre>
+          <h2>In a startup script (cloud-init, user data)</h2>
+          <pre class="cmd">#!/bin/bash
+set -e
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+apt-get install -y nodejs
+npm install -g @urd/urd
+urd install --user ubuntu --enroll ${cfg.publicUrl} ${token}</pre>
+          <p class="hint">Startup scripts run as root, so there's no sudo. Store the token in your cloud's secret store (AWS Secrets Manager, Google Secret Manager, Azure Key Vault) and read it in the script, rather than writing it into the script.</p>
+        </div>
+        <p class="lede" style="margin-top:16px"><a href="/install">Back</a></p>`,
+      ),
+    );
+  }));
+
+  r.post("/install/cloud-token/:id/revoke", guard("admin", async (req, s) => {
+    const done = await db.query<{ label: string }>("UPDATE enroll_tokens SET revoked_at = now() WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL RETURNING label", [req.params.id, s.org.id]);
+    if (done[0]) await audit(s.org.id, s.user.email, "cloud-token-revoked", { label: done[0].label });
+    return redirect("/install");
   }));
 
   r.post("/install/token", guard("member", async (_req, s) => {
@@ -511,8 +584,8 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
   // --- Machines ---
   r.get("/machines", guard("member", async (req, s) => {
     const mine = s.role === "member";
-    const rows = await db.query<{ id: string; hostname: string; os: string; urd_version: string; last_seen: string | null; enrolled_at: string; revoked_at: string | null; status: Record<string, unknown>; email: string | null; record_acked: string; record_problem: string | null }>(
-      `SELECT m.id, m.hostname, m.os, m.urd_version, m.last_seen, m.enrolled_at, m.revoked_at, m.status, u.email, m.record_acked, m.record_problem
+    const rows = await db.query<{ id: string; hostname: string; os: string; urd_version: string; last_seen: string | null; enrolled_at: string; revoked_at: string | null; status: Record<string, unknown>; email: string | null; record_acked: string; record_problem: string | null; kind: string; label: string | null }>(
+      `SELECT m.id, m.hostname, m.os, m.urd_version, m.last_seen, m.enrolled_at, m.revoked_at, m.status, u.email, m.record_acked, m.record_problem, m.kind, m.label
          FROM machines m LEFT JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 ${mine ? "AND m.user_id = $2" : ""}
         ORDER BY m.revoked_at IS NOT NULL, m.last_seen DESC NULLS LAST`,
       mine ? [s.org.id, s.user.id] : [s.org.id],
@@ -522,7 +595,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
       if (m.revoked_at) return html`<span class="pill off">Removed</span>`;
       if (!m.last_seen) return html`<span class="pill warn">Not checked in yet</span>`;
       const quiet = Date.now() - new Date(m.last_seen).getTime() > 15 * 60_000;
-      if (quiet) return html`<span class="pill warn">Quiet</span>`;
+      if (quiet) return m.kind === "cloud" ? html`<span class="pill off">Not running</span>` : html`<span class="pill warn">Quiet</span>`;
       if (m.status.daemon === false) return html`<span class="pill bad">Urd stopped</span>`;
       return html`<span class="pill ok">Fine</span>`;
     };
@@ -535,7 +608,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
           ${rows.length
             ? rows.map((m) => html`<tr>
               <td>${m.hostname}<small>${m.os}</small></td>
-              <td>${health(m)}${statusLine(m.status)}${recordLine(m)}${policyLine(m.status, policyVersion)}</td>
+              <td>${health(m)}${statusLine(m.status)}${recordLine(m)}${policyLine(m.status, policyVersion)}${m.kind === "cloud" ? html`<small>Cloud machine${m.label ? `: ${m.label}` : ""}</small>` : ""}</td>
               <td>${when(m.last_seen)}</td>
               <td>${m.urd_version || "?"}</td>
               ${mine ? "" : html`<td>${m.email ?? "?"}</td>`}

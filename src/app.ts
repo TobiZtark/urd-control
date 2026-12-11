@@ -16,7 +16,8 @@ import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedI
 import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
 import { machineApi } from "./machines.js";
 import { recordApi } from "./record.js";
-import { checkPolicy, latestPolicy, policyApi, policyState, publishPolicy, STARTER_POLICY, type PolicyVersion } from "./companyPolicy.js";
+import { answerApproval, APPROVAL_SELECT, approvalApi, expireApprovals, type ApprovalRequest } from "./approvals.js";
+import { approvalsBy, checkPolicy, latestPolicy, policyApi, policyState, publishPolicy, STARTER_POLICY, type PolicyVersion } from "./companyPolicy.js";
 
 export interface OrgSettings {
   /** Google Workspace domains whose people may enrol themselves. */
@@ -765,10 +766,72 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     return redirect(`/policy?done=${encodeURIComponent(`Version ${version} published. Machines apply it at their next check-in.`)}`);
   }));
 
+  // --- Approvals by role ---
+  r.get("/approvals", guard("member", async (req, s) => {
+    await expireApprovals(db);
+    const mine = s.role === "member";
+    const canAnswer = atLeast(s.role, "approver");
+    const scope = mine ? "AND m.user_id = $2" : "";
+    const args = mine ? [s.org.id, s.user.id] : [s.org.id];
+    const waiting = await db.query<ApprovalRequest>(`${APPROVAL_SELECT} WHERE a.org_id = $1 AND a.status = 'waiting' ${scope} ORDER BY a.created_at`, args);
+    const done = await db.query<ApprovalRequest>(`${APPROVAL_SELECT} WHERE a.org_id = $1 AND a.status <> 'waiting' ${scope} ORDER BY a.created_at DESC LIMIT 50`, args);
+    const policyBy = approvalsBy((await latestPolicy(db, s.org.id))?.yaml);
+    const left = (t: string) => {
+      const sec = Math.max(0, Math.round((new Date(t).getTime() - Date.now()) / 1000));
+      return sec >= 90 ? `${Math.round(sec / 60)} min left` : `${sec} s left`;
+    };
+    const OUTCOME: Record<string, string> = { allow: "Approved", deny: "Denied", expired: "No answer in time" };
+    return page(
+      layout(
+        { ...frame(s, "Approvals", "/approvals"), refresh: waiting.length ? 10 : 30 },
+        html`<div class="head"><div><h1>Approvals</h1><p class="lede">${policyBy === "approvers"
+          ? `${s.org.name}'s policy sends risky actions here, to its approvers. Nobody can approve their own agent's actions.`
+          : `${s.org.name}'s policy lets each person approve their own agents. To send approvals here instead, add "approvals: by: approvers" to the company policy.`}</p></div></div>
+        ${notice("ok", req.query.get("done"))}${notice("bad", req.query.get("error"))}
+        <h2>Waiting</h2>
+        ${waiting.length
+          ? waiting.map((a) => {
+              const own = a.owner_id === s.user.id;
+              return html`<div class="card stack approval">
+                <div class="row" style="justify-content:space-between"><strong>${a.request.explain || a.request.what}</strong><span class="pill ${a.request.tier === "critical" ? "bad" : "warn"}">${left(a.expires_at)}</span></div>
+                <pre class="cmd">${a.request.what}</pre>
+                <p>${a.owner_email ?? "Someone"}'s agent (${a.request.agent}) on ${a.hostname}, in ${a.request.project}. Urd asks because: ${a.request.summary}</p>
+                ${canAnswer && !own
+                  ? html`<form class="row" method="post" action="/approvals/${a.id}">
+                      <label style="flex:1 1 240px">Note<span class="hint">Optional. The agent and the person see it.</span><input type="text" name="note" maxlength="300"></label>
+                      <button class="btn" type="submit" name="answer" value="deny">Deny</button>
+                      <button class="btn go" type="submit" name="answer" value="allow">Approve</button>
+                    </form>`
+                  : html`<p class="hint">${own && canAnswer ? "This is your machine, so another approver has to answer it." : "Waiting for an approver."}</p>`}
+              </div>`;
+            })
+          : html`<p class="empty">Nothing waiting. This page refreshes by itself.</p>`}
+        ${done.length
+          ? html`<h2 style="margin-top:28px">Answered</h2>
+            <table><thead><tr><th>Asked</th><th>Action</th><th>Machine</th><th>Answer</th></tr></thead><tbody>
+            ${done.map((a) => html`<tr><td>${when(a.created_at)}</td><td>${a.request.explain || a.request.what}<small>${a.request.what}</small></td><td>${a.hostname}<small>${a.owner_email ?? ""}</small></td>
+              <td><span class="pill ${a.status === "allow" ? "ok" : a.status === "deny" ? "bad" : "off"}">${OUTCOME[a.status]}</span>${a.answered_by ? html`<small>${a.answered_by}${a.note ? `: ${a.note}` : ""}</small>` : ""}</td></tr>`)}
+            </tbody></table>`
+          : ""}`,
+      ),
+    );
+  }));
+
+  r.post("/approvals/:id", guard("approver", async (req, s) => {
+    const f = form(req);
+    const answer = f.get("answer");
+    if (answer !== "allow" && answer !== "deny") return redirect("/approvals?error=" + encodeURIComponent("Choose Approve or Deny."));
+    const got = await answerApproval(db, cfg, { orgId: s.org.id, id: req.params.id!, userId: s.user.id, email: s.user.email, answer, note: f.get("note") ?? "" });
+    if (!got.ok) return redirect("/approvals?error=" + encodeURIComponent(got.why));
+    await audit(s.org.id, s.user.email, answer === "allow" ? "approval-allowed" : "approval-denied", { request: req.params.id, note: (f.get("note") ?? "").slice(0, 300) });
+    return redirect("/approvals?done=" + encodeURIComponent(answer === "allow" ? "Approved. The agent goes ahead within a few seconds." : "Denied. The agent has been told."));
+  }));
+
   // --- The machines' side ---
   machineApi(r, db, cfg, { audit });
   recordApi(r, db, { audit });
   policyApi(r, db);
+  approvalApi(r, db, cfg, { audit, send: mail, log });
 
   return { router: r };
 }

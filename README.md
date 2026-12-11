@@ -9,7 +9,9 @@ Private. The part of Urd that companies pay for: one place to see and control Ur
 - **Central record.** Machines forward their signed record. Each entry is checked (order, links, fingerprints, signatures) before it's stored, then searchable and exportable across the company.
 - **Company policy.** Rules every machine applies as minimums. Each version is signed with the company's own key, which machines pin when they join; a machine's own policy can add to it, never loosen it.
 
-Coming next: approvals by role, and automatic user sync (SCIM).
+- **Approvals by role.** With `approvals: by: approvers` in the company policy, actions that need a yes go to the company's approvers here instead of the person at the machine. Nobody can approve their own machine's requests. Answers are signed with the company's key and bound to the exact request.
+
+Coming next: automatic user sync (SCIM).
 
 ## Running it
 

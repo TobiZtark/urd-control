@@ -25,11 +25,14 @@ export interface Frame {
   role?: Role | null;
   here?: string;
   csrf?: string;
+  /** Reload every this many seconds, for pages that wait on others (no scripts needed). */
+  refresh?: number;
 }
 
 const NAV: Array<{ path: string; label: string; roles: Role[] }> = [
   { path: "/", label: "Overview", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/machines", label: "Machines", roles: ["owner", "admin", "approver", "viewer", "member"] },
+  { path: "/approvals", label: "Approvals", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/record", label: "Record", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/policy", label: "Policy", roles: ["owner", "admin", "approver", "viewer", "member"] },
   { path: "/people", label: "People", roles: ["owner", "admin"] },
@@ -45,6 +48,7 @@ export function layout(f: Frame, body: Html): Html {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${f.title} · Urd</title>
+${f.refresh ? html`<meta http-equiv="refresh" content="${String(f.refresh)}">` : ""}
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>

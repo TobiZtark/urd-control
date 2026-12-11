@@ -158,6 +158,26 @@ const STEPS: string[] = [
     PRIMARY KEY (org_id, version)
   );
   `,
+  // 5: approvals by role. A machine asks; one of the company's approvers answers; the answer is signed.
+  `
+  CREATE TABLE approval_requests (
+    id text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    machine_id text NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+    seq bigint NOT NULL,
+    request jsonb NOT NULL,
+    request_hash text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    status text NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'allow', 'deny', 'expired')),
+    answered_by text,
+    answered_at timestamptz,
+    note text,
+    doc text,
+    sig text
+  );
+  CREATE INDEX approvals_waiting ON approval_requests (org_id, status, expires_at);
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

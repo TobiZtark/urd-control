@@ -45,6 +45,14 @@ detectors: {}
 #  git-force-push: critical
 #  package-publish: critical
 
+# Who says yes when an action needs approval.
+#   person: whoever runs the agent, as on their own (the default)
+#   approvers: only the company's approvers, in this control centre. People can't approve their own agents.
+# approvals:
+#   by: approvers
+#   checks: [package-publish, git-push-protected]   # only these; leave out for every approval
+#   waitMinutes: 5                                   # then it's a no
+
 # Your own rules. Each needs an id, a tier, and at least one of: tool, command (a pattern) or path.
 rules: []
 #  - id: no-production-database
@@ -97,7 +105,13 @@ export function checkPolicy(text: string): { errors: string[]; notes: string[] }
     }
   };
 
-  known(d, ["version", "paths", "branches", "detectors", "rules", "snapshots"], "");
+  known(d, ["version", "paths", "branches", "detectors", "rules", "snapshots", "approvals"], "");
+  const appr = mapping(d.approvals, "approvals");
+  known(appr, ["by", "checks", "waitMinutes"], "approvals: ");
+  if (appr.by !== undefined && appr.by !== "person" && appr.by !== "approvers") errors.push(`approvals: by should be person (whoever runs the agent answers) or approvers (only the company's approvers answer), not ${JSON.stringify(appr.by)}.`);
+  strings(appr.checks, "approvals: checks");
+  if (Array.isArray(appr.checks)) for (const c of appr.checks) if (typeof c === "string" && !KNOWN_CHECKS.includes(c)) notes.push(`approvals: "${c}" isn't one of Urd's checks that this control centre knows.`);
+  if (appr.waitMinutes !== undefined && !(typeof appr.waitMinutes === "number" && appr.waitMinutes >= 1 && appr.waitMinutes <= 30)) errors.push("approvals: waitMinutes should be a number from 1 to 30.");
   if (d.version !== 1) errors.push("The first setting should be: version: 1");
   const paths = mapping(d.paths, "paths");
   known(paths, ["secrets", "protected", "notSecrets"], "paths: ");
@@ -192,6 +206,13 @@ export async function latestPolicy(db: Db, orgId: string): Promise<(PolicyVersio
   return (await db.query<PolicyVersion & { doc: string; sig: string }>("SELECT version, yaml, note, published_by, published_at, doc, sig FROM company_policies WHERE org_id = $1 ORDER BY version DESC LIMIT 1", [orgId]))[0] ?? null;
 }
 
+/** Sign with the company's policy key: machines trust only what this key signed. */
+export async function signForOrg(db: Db, cfg: Config, orgId: string, doc: string): Promise<string> {
+  await policyKey(db, cfg, orgId);
+  const k = (await db.query<{ policy_key_priv: string }>("SELECT policy_key_priv FROM organizations WHERE id = $1", [orgId]))[0]!;
+  return crypto.sign(null, Buffer.from(doc), crypto.createPrivateKey(unseal(cfg, k.policy_key_priv, orgId))).toString("base64");
+}
+
 /** Sign and store a new version. The caller has checked it. */
 export async function publishPolicy(db: Db, cfg: Config, orgId: string, yaml: string, note: string, by: string): Promise<number> {
   await policyKey(db, cfg, orgId);
@@ -226,4 +247,14 @@ export function policyState(status: Record<string, unknown>, latest: number): { 
   if (cp.error) return { ok: false, text: `Policy v${latest} not applied: ${cp.error}` };
   if (cp.version === latest) return { ok: true, text: `Policy v${latest} applied` };
   return { ok: false, text: cp.version ? `Still on policy v${cp.version}; v${latest} arrives at its next check-in` : `Policy v${latest} arrives at its next check-in` };
+}
+
+/** Who answers approvals under this policy: "approvers" only if it says so. */
+export function approvalsBy(yaml: string | undefined): "person" | "approvers" {
+  try {
+    const d = parseYaml(yaml ?? "") as { approvals?: { by?: unknown } } | null;
+    return d?.approvals?.by === "approvers" ? "approvers" : "person";
+  } catch {
+    return "person";
+  }
 }

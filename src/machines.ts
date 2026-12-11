@@ -11,6 +11,7 @@ import type { Config } from "./config.js";
 import type { Db } from "./db.js";
 import { json, type Req, type Res, type Router } from "./http.js";
 import { noteRecordKey } from "./record.js";
+import { latestPolicy, policyKey } from "./companyPolicy.js";
 
 export const HEARTBEAT_SECONDS = 60;
 /** How far a machine's clock may be from ours. */
@@ -58,6 +59,12 @@ export async function verifyMachine(db: Db, req: Req): Promise<Machine | Res> {
 }
 
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+const count = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 1e9 ? v : 0);
+function companyPolicyStatus(v: unknown): { version: number; latest: number; error: string | null } | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const c = v as Record<string, unknown>;
+  return { version: count(c.version), latest: count(c.latest), error: str(c.error, 300) || null };
+}
 
 export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: string, actor: string, action: string, detail?: Record<string, unknown>) => Promise<unknown> }) {
   r.post("/api/v1/enroll", async (req) => {
@@ -95,7 +102,8 @@ export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: s
     const org = (await db.query<{ name: string }>("SELECT name FROM organizations WHERE id = $1", [used.org_id]))[0]!;
     const who = (await db.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [used.user_id]))[0];
     await h.audit(used.org_id, who?.email ?? used.user_id, "machine-enrolled", { machine: machineId, hostname: str(b.hostname, 120) });
-    return json(200, { machineId, org: { id: used.org_id, name: org.name }, controlUrl: cfg.publicUrl, heartbeatSeconds: HEARTBEAT_SECONDS });
+    // The machine pins the company's policy key now, and only ever applies policies signed with it.
+    return json(200, { machineId, org: { id: used.org_id, name: org.name }, controlUrl: cfg.publicUrl, heartbeatSeconds: HEARTBEAT_SECONDS, policyKey: await policyKey(db, cfg, used.org_id) });
   });
 
   r.post("/api/v1/heartbeat", async (req) => {
@@ -118,6 +126,7 @@ export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: s
       unchecked: typeof st.unchecked === "number" ? Math.min(Math.max(0, Math.round(st.unchecked)), 1000) : undefined,
       recordSeq: typeof st.recordSeq === "number" ? st.recordSeq : undefined,
       policy: str(st.policy, 80) || undefined,
+      companyPolicy: companyPolicyStatus(st.companyPolicy),
     };
     await db.query(
       // Healthy again: a later problem gets a new alert.
@@ -127,7 +136,15 @@ export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: s
     if (typeof b.recordKey === "string" && b.recordKey.length < 1000) await noteRecordKey(db, { id: machine.id, org_id: machine.org_id, hostname: machine.hostname }, b.recordKey, h.audit);
     // Where to send the record from: the last entry stored here.
     const rec = (await db.query<{ record_acked: string }>("SELECT record_acked FROM machines WHERE id = $1", [machine.id]))[0]!;
-    return json(200, { ok: true, heartbeatSeconds: HEARTBEAT_SECONDS, recordFrom: Number(rec.record_acked) });
+    const latest = await latestPolicy(db, machine.org_id);
+    return json(200, {
+      ok: true,
+      heartbeatSeconds: HEARTBEAT_SECONDS,
+      recordFrom: Number(rec.record_acked),
+      policyVersion: latest?.version ?? 0,
+      // For machines that joined before company policies: they pin this at their first check-in.
+      policyKey: await policyKey(db, cfg, machine.org_id),
+    });
   });
 }
 

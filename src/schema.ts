@@ -142,6 +142,22 @@ const STEPS: string[] = [
   CREATE INDEX record_org_ts ON record_entries (org_id, ts DESC);
   CREATE INDEX record_tsv ON record_entries USING gin (tsv);
   `,
+  // 4: company policy. Each version signed with the company's own key; machines apply it as minimums.
+  `
+  ALTER TABLE organizations ADD COLUMN policy_key_pub text;
+  ALTER TABLE organizations ADD COLUMN policy_key_priv text;
+  CREATE TABLE company_policies (
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    version integer NOT NULL,
+    yaml text NOT NULL,
+    note text NOT NULL DEFAULT '',
+    published_by text NOT NULL,
+    published_at timestamptz NOT NULL,
+    doc text NOT NULL,
+    sig text NOT NULL,
+    PRIMARY KEY (org_id, version)
+  );
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

@@ -16,6 +16,7 @@ import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedI
 import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
 import { machineApi } from "./machines.js";
 import { recordApi } from "./record.js";
+import { checkPolicy, latestPolicy, policyApi, policyState, publishPolicy, STARTER_POLICY, type PolicyVersion } from "./companyPolicy.js";
 
 export interface OrgSettings {
   /** Google Workspace domains whose people may enrol themselves. */
@@ -497,6 +498,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
         ORDER BY m.revoked_at IS NOT NULL, m.last_seen DESC NULLS LAST`,
       mine ? [s.org.id, s.user.id] : [s.org.id],
     );
+    const policyVersion = (await latestPolicy(db, s.org.id))?.version ?? 0;
     const health = (m: (typeof rows)[number]) => {
       if (m.revoked_at) return html`<span class="pill off">Removed</span>`;
       if (!m.last_seen) return html`<span class="pill warn">Not checked in yet</span>`;
@@ -514,7 +516,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
           ${rows.length
             ? rows.map((m) => html`<tr>
               <td>${m.hostname}<small>${m.os}</small></td>
-              <td>${health(m)}${statusLine(m.status)}${recordLine(m)}</td>
+              <td>${health(m)}${statusLine(m.status)}${recordLine(m)}${policyLine(m.status, policyVersion)}</td>
               <td>${when(m.last_seen)}</td>
               <td>${m.urd_version || "?"}</td>
               ${mine ? "" : html`<td>${m.email ?? "?"}</td>`}
@@ -685,11 +687,96 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     return { status: 200, headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="urd-record-${new Date().toISOString().slice(0, 10)}.csv"`, "cache-control": "no-store" }, body: lines.join("\r\n") + "\r\n" };
   }));
 
+  // --- Company policy: minimums every joined machine applies ---
+  const policyPage = async (s: Session & { org: Org; role: Role }, opts: { yaml?: string; note?: string; result?: { errors: string[]; notes: string[] }; done?: string | null; error?: string | null } = {}) => {
+    const latest = await latestPolicy(db, s.org.id);
+    const history = await db.query<PolicyVersion>("SELECT version, yaml, note, published_by, published_at FROM company_policies WHERE org_id = $1 ORDER BY version DESC LIMIT 50", [s.org.id]);
+    const canEdit = s.role === "owner" || s.role === "admin";
+    const seesFleet = s.role !== "member";
+    const machines = seesFleet && latest
+      ? await db.query<{ hostname: string; status: Record<string, unknown> }>("SELECT hostname, status FROM machines WHERE org_id = $1 AND revoked_at IS NULL ORDER BY hostname", [s.org.id])
+      : [];
+    const states = machines.map((m) => ({ hostname: m.hostname, state: policyState(m.status ?? {}, latest!.version)! }));
+    const applied = states.filter((x) => x.state.ok).length;
+    const behind = states.filter((x) => !x.state.ok);
+    const result = opts.result;
+    return page(
+      layout(
+        frame(s, "Company policy", "/policy"),
+        html`<div class="head"><div><h1>Company policy</h1><p class="lede">Rules every machine in ${s.org.name} applies on top of its own policy. A machine's own policy can add to them or be stricter. It can't loosen them.</p></div></div>
+        ${notice("ok", opts.done ?? null)}${notice("bad", opts.error ?? null)}
+        ${latest
+          ? html`<div class="card stack"><h2>Version ${latest.version}</h2>
+              <p>Published ${when(latest.published_at)} by ${latest.published_by}${latest.note ? html`: ${latest.note}` : ""}.</p>
+              ${seesFleet
+                ? html`<p>${applied} of ${states.length} machine${states.length === 1 ? "" : "s"} ${applied === 1 ? "has" : "have"} applied it.</p>
+                  ${behind.length ? html`<ul class="plain">${behind.map((b) => html`<li><strong>${b.hostname}</strong>: ${b.state.text}</li>`)}</ul>` : ""}`
+                : ""}</div>`
+          : html`<div class="card"><p>No company policy yet. Until you publish one, each machine uses only its own policy.</p></div>`}
+        ${canEdit
+          ? html`<form class="card stack" method="post" action="/policy/publish" style="margin-top:20px">
+              <h2>${latest ? "Change the policy" : "Write the first policy"}</h2>
+              <p class="hint">Machines check that the company signed it, then apply it at their next check-in, within a minute or two.</p>
+              ${result && result.errors.length ? html`<div class="notice bad"><strong>Fix these before publishing:</strong><ul class="plain">${result.errors.map((e) => html`<li>${e}</li>`)}</ul></div>` : ""}
+              ${result && !result.errors.length ? html`<div class="notice ok">This policy reads correctly.</div>` : ""}
+              ${result && result.notes.length ? html`<div class="notice"><ul class="plain">${result.notes.map((e) => html`<li>${e}</li>`)}</ul></div>` : ""}
+              <label>Policy<textarea name="yaml" rows="24" spellcheck="false">${opts.yaml ?? latest?.yaml ?? STARTER_POLICY}</textarea></label>
+              <label>What changed<span class="hint">Shown in the history and the activity log.</span><input type="text" name="note" maxlength="200" value="${opts.note ?? ""}"></label>
+              <div class="row"><button class="btn" type="submit" formaction="/policy/check">Check</button><button class="btn go" type="submit">Publish as version ${(latest?.version ?? 0) + 1}</button></div>
+            </form>`
+          : latest
+            ? html`<div class="card stack" style="margin-top:20px"><h2>The policy</h2><pre class="cmd">${latest.yaml}</pre></div>`
+            : ""}
+        ${history.length
+          ? html`<h2 style="margin-top:28px">History</h2>
+            <table><thead><tr><th>Version</th><th>Published</th><th>What changed</th>${canEdit ? html`<th></th>` : ""}</tr></thead><tbody>
+            ${history.map((h) => html`<tr><td>${h.version}</td><td>${when(h.published_at)}<small>${h.published_by}</small></td><td>${h.note || "—"}</td>
+              ${canEdit ? html`<td>${h.version === latest!.version ? "Current" : html`<form method="post" action="/policy/publish"><input type="hidden" name="yaml" value="${h.yaml}"><input type="hidden" name="note" value="Back to version ${h.version}"><button class="btn" type="submit">Publish again</button></form>`}</td>` : ""}</tr>`)}
+            </tbody></table>`
+          : ""}`,
+      ),
+    );
+  };
+
+  r.get("/policy", guard("member", async (req, s) => policyPage(s, { done: req.query.get("done"), error: req.query.get("error") })));
+
+  r.post("/policy/check", guard("admin", async (req, s) => {
+    const f = form(req);
+    const yaml = f.get("yaml") ?? "";
+    return policyPage(s, { yaml, note: f.get("note") ?? "", result: checkPolicy(yaml) });
+  }));
+
+  r.post("/policy/publish", guard("admin", async (req, s) => {
+    const f = form(req);
+    const yaml = (f.get("yaml") ?? "").replace(/\r\n/g, "\n");
+    const note = (f.get("note") ?? "").trim().slice(0, 200);
+    const result = checkPolicy(yaml);
+    if (result.errors.length) return policyPage(s, { yaml, note, result });
+    const latest = await latestPolicy(db, s.org.id);
+    if (latest && latest.yaml === yaml) return policyPage(s, { yaml, note, error: `That's the same as version ${latest.version}, so nothing was published.` });
+    let version: number;
+    try {
+      version = await publishPolicy(db, cfg, s.org.id, yaml, note, s.user.email);
+    } catch (e) {
+      log(`publishing a company policy: ${(e as Error).message}`);
+      return policyPage(s, { yaml, note, error: (e as Error).message });
+    }
+    await audit(s.org.id, s.user.email, "policy-published", { version, note });
+    return redirect(`/policy?done=${encodeURIComponent(`Version ${version} published. Machines apply it at their next check-in.`)}`);
+  }));
+
   // --- The machines' side ---
   machineApi(r, db, cfg, { audit });
   recordApi(r, db, { audit });
+  policyApi(r, db);
 
   return { router: r };
+}
+
+function policyLine(status: Record<string, unknown>, latest: number) {
+  const p = policyState(status ?? {}, latest);
+  if (!p) return "";
+  return html`<small ${p.ok ? "" : html`style="color:var(--wait)"`}>${p.text}</small>`;
 }
 
 function recordLine(m: { record_acked: string; record_problem: string | null; status: Record<string, unknown> }) {

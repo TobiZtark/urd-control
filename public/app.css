@@ -90,3 +90,6 @@ ol.steps li + li { margin-top: 18px; }
   .me { margin-left: 0; width: 100%; }
   table { display: block; overflow-x: auto; }
 }
+ul.plain { margin: 6px 0 0; padding-left: 20px; }
+ul.plain li { margin: 4px 0; }
+.notice ul.plain { margin-top: 6px; }

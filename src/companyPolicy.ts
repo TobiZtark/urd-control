@@ -23,6 +23,7 @@ export const KNOWN_CHECKS = [
   "after-secret-outbound", "suspicious-code", "urd-recon", "pipe-to-shell", "dynamic-command", "inline-code-risky",
   "unanalyzable", "too-long", "check-timeout", "check-failed", "unresolved-argument", "agent-config-write", "startup-file-write",
   "rm-recursive", "git-reset-hard", "git-discard", "permissions-recursive", "app-escape", "admin-rights", "sudo-password",
+  "outside-project-write", "urd-undo", "cloud-delete", "cloud-secret-read", "cloud-access-change", "infra-apply", "infra-apply-unattended",
 ];
 
 export const STARTER_POLICY = `# Rules every machine in the company applies, on top of its own policy.
@@ -161,7 +162,7 @@ function kek(cfg: Config): Buffer | null {
   return k;
 }
 
-function seal(cfg: Config, pem: string, orgId: string): string {
+export function seal(cfg: Config, pem: string, orgId: string): string {
   const k = kek(cfg);
   if (!k) return `plain:${pem}`;
   const iv = crypto.randomBytes(12);
@@ -171,7 +172,7 @@ function seal(cfg: Config, pem: string, orgId: string): string {
   return `v1:${iv.toString("base64")}:${c.getAuthTag().toString("base64")}:${ct.toString("base64")}`;
 }
 
-function unseal(cfg: Config, stored: string, orgId: string): string {
+export function unseal(cfg: Config, stored: string, orgId: string): string {
   if (stored.startsWith("plain:")) return stored.slice(6);
   const [v, iv, tag, ct] = stored.split(":");
   const k = kek(cfg);

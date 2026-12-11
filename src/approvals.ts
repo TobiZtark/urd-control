@@ -12,6 +12,7 @@ import type { Db } from "./db.js";
 import { json, type Router } from "./http.js";
 import { verifyMachine, type Machine } from "./machines.js";
 import { signForOrg } from "./companyPolicy.js";
+import { postAlert } from "./alerts.js";
 
 type Send = (m: { to: string; subject: string; text: string }) => Promise<void>;
 type Audit = (orgId: string, actor: string, action: string, detail?: Record<string, unknown>) => Promise<unknown>;
@@ -128,6 +129,12 @@ export function approvalApi(r: Router, db: Db, cfg: Config, h: { audit: Audit; s
         })
         .catch((e) => h.log(`emailing ${a.email} about an approval: ${(e as Error).message}`));
     }
+    // Slack or Teams too: email is too slow for an agent that's waiting.
+    void postAlert(db, cfg, machine.org_id, {
+      title: `Approval needed: ${request.explain || request.what}`.slice(0, 200),
+      lines: [`${owner?.email ?? "Someone"}'s agent (${request.agent}) on ${machine.hostname} wants to run:`, request.what.slice(0, 300), `Why Urd asks: ${request.summary}`, `Answer within ${minutes} minute${minutes === 1 ? "" : "s"}, or it's denied.`],
+      link: { label: "Approve or deny", url: `${cfg.publicUrl}/approvals` },
+    }, h.log).catch((e) => h.log(`approval alert: ${(e as Error).message}`));
     if (!approvers.length) h.log(`approval ${id}: ${machine.hostname}'s company has no other approvers, so it will be denied`);
     return json(200, { id, approvers: approvers.length });
   });

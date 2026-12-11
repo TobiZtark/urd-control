@@ -23,6 +23,8 @@ export interface Config {
   keyEncryptionKey?: string;
   /** Self-run: anyone who signs in may create a company only if this is on (hosted: on). */
   openSignup: boolean;
+  /** Tests only, never from the environment: accept webhooks on 127.0.0.1. */
+  localWebhooksForTests?: boolean;
 }
 
 export function configFromEnv(env = process.env): Config {

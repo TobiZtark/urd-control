@@ -219,6 +219,18 @@ const STEPS: string[] = [
     PRIMARY KEY (group_id, scim_user_id)
   );
   `,
+  // 7: alerts in Slack or Teams. The webhook address is a secret, so it's kept encrypted.
+  `
+  CREATE TABLE alert_channels (
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('slack', 'teams')),
+    url_sealed text NOT NULL,
+    added_by text NOT NULL,
+    added_at timestamptz NOT NULL DEFAULT now(),
+    last_error text,
+    PRIMARY KEY (org_id, kind)
+  );
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

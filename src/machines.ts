@@ -6,6 +6,7 @@
  * with the private half, which never leaves the machine. Each signed request carries a time
  * that must be later than the last one, so a recorded request can't be sent again.
  */
+import { postAlert } from "./alerts.js";
 import crypto from "node:crypto";
 import type { Config } from "./config.js";
 import type { Db } from "./db.js";
@@ -175,6 +176,7 @@ export async function alertUnhealthy(db: Db, cfg: Config, send: (m: { to: string
     const text =
       `${list.length === 1 ? "A machine" : `${list.length} machines`} in ${list[0]!.org_name} may not be protected by Urd:\n\n${lines.join("\n")}\n\n` +
       `A quiet machine may just be asleep or offline. If Urd was stopped, agents on it aren't being checked; ask its owner to start it again.\n\n${cfg.publicUrl}/machines`;
+    await postAlert(db, cfg, orgId, { title: `${list.length === 1 ? `${list[0]!.hostname} may not be protected by Urd` : `${list.length} machines may not be protected by Urd`}`, lines: lines.map((l) => l.slice(2)), link: { label: "See machines", url: `${cfg.publicUrl}/machines` } }, log);
     for (const { email } of admins) {
       try {
         await send({ to: email, subject: `Urd: ${list.length === 1 ? `${list[0]!.hostname} needs a look` : `${list.length} machines need a look`}`, text });
@@ -190,6 +192,7 @@ export async function alertUnhealthy(db: Db, cfg: Config, send: (m: { to: string
       RETURNING m.id, m.org_id, o.name AS org_name, m.hostname, m.record_problem`,
   );
   for (const b of broken) {
+    await postAlert(db, cfg, b.org_id, { title: `${b.hostname}'s record didn't check out`, lines: [b.record_problem], link: { label: "See machines", url: `${cfg.publicUrl}/machines` } }, log);
     const admins = await db.query<{ email: string }>("SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 AND m.role IN ('owner', 'admin')", [b.org_id]);
     for (const { email } of admins) {
       try {

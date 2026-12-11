@@ -16,6 +16,7 @@ import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedI
 import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
 import { machineApi } from "./machines.js";
 import { recordApi } from "./record.js";
+import { channels, CHANNEL_NAMES, checkWebhook, postAlert, setChannel, type ChannelKind } from "./alerts.js";
 import { joinFromDirectory, newScimToken, scimApi, type DirectorySettings } from "./scim.js";
 import { answerApproval, APPROVAL_SELECT, approvalApi, expireApprovals, type ApprovalRequest } from "./approvals.js";
 import { approvalsBy, checkPolicy, latestPolicy, policyApi, policyState, publishPolicy, STARTER_POLICY, type PolicyVersion } from "./companyPolicy.js";
@@ -560,11 +561,26 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
               (SELECT count(*)::int FROM scim_users WHERE org_id = $1 AND user_id IS NOT NULL AND active) AS joined, (SELECT count(*)::int FROM scim_groups WHERE org_id = $1) AS groups`,
       [s.org.id],
     ))[0]!;
+    const alertChannels = await channels(db, s.org.id);
     return page(
       layout(
         frame(s, "Settings", "/settings"),
         html`<div class="head"><div><h1>Settings</h1><p class="lede">How people join ${s.org.name} and install Urd.</p></div></div>
         ${notice("ok", o.done)}${notice("bad", o.error)}
+        <div class="card stack" style="margin-bottom:20px">
+          <h2>Alerts in Slack or Teams</h2>
+          <p>Approval requests, and machines that stop being protected, are posted to a channel as well as emailed. Agents only wait a few minutes for an approval, so a channel your approvers watch makes a real difference.</p>
+          ${(["slack", "teams"] as ChannelKind[]).map((k) => {
+            const ch = alertChannels.find((c) => c.kind === k);
+            return html`<form class="stack" method="post" action="/settings/alerts/${k}" style="border-top:1px solid var(--line);padding-top:14px">
+              <label>${CHANNEL_NAMES[k]} webhook${ch
+                ? html`<span class="hint">Set by ${ch.added_by} ${when(ch.added_at)}.${ch.last_error ? html` <strong style="color:var(--stop)">Last post failed: ${ch.last_error}</strong>` : ""} Paste a new address to replace it.</span>`
+                : html`<span class="hint">${k === "slack" ? "In Slack: Apps → Incoming WebHooks → Add to a channel, then copy the Webhook URL." : "In Teams: the channel's … → Workflows → \"Post to a channel when a webhook request is received\", then copy the address it gives."}</span>`}
+                <input type="text" name="url" autocomplete="off" placeholder="https://…"></label>
+              <div class="row"><button class="btn go" type="submit" name="do" value="save">Save</button>${ch ? html`<button class="btn" type="submit" name="do" value="test">Send a test</button><button class="btn" type="submit" name="do" value="remove">Remove</button>` : ""}</div>
+            </form>`;
+          })}
+        </div>
         <div class="card stack" style="margin-bottom:20px">
           <h2>Directory sync (SCIM)</h2>
           <p>Your company's directory adds people here, sets their role from their groups, and takes their access away when they leave. It works with Microsoft Entra ID, Okta, OneLogin and JumpCloud. People still sign in with Google or Microsoft.</p>
@@ -610,6 +626,29 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     const token = await newScimToken(db, s.org.id, s.user.email);
     await audit(s.org.id, s.user.email, had ? "directory-token-replaced" : "directory-sync-on");
     return settingsPage(s, { scimToken: token, done: had ? "New token made. The old one stopped working; put this one in your directory." : null });
+  }));
+
+  r.post("/settings/alerts/:kind", guard("admin", async (req, s) => {
+    const kind = req.params.kind as ChannelKind;
+    if (kind !== "slack" && kind !== "teams") return redirect("/settings");
+    const f = form(req);
+    const name = CHANNEL_NAMES[kind];
+    const back = (k: "done" | "error", t: string) => redirect(`/settings?${k}=${encodeURIComponent(t)}`);
+    if (f.get("do") === "remove") {
+      await db.query("DELETE FROM alert_channels WHERE org_id = $1 AND kind = $2", [s.org.id, kind]);
+      await audit(s.org.id, s.user.email, "alerts-removed", { channel: kind });
+      return back("done", `${name} alerts are off.`);
+    }
+    if (f.get("do") === "test") {
+      const [r] = await postAlert(db, cfg, s.org.id, { title: "Test from Urd", lines: [`${s.user.email} sent this from ${s.org.name}'s control centre. Approval requests will look like this.`], link: { label: "Open the control centre", url: cfg.publicUrl } }, log, kind);
+      return r?.error ? back("error", `The test didn't arrive: ${r.error}`) : back("done", `Test sent to ${name}. Check the channel.`);
+    }
+    const url = (f.get("url") ?? "").trim();
+    const why = checkWebhook(kind, url, cfg.localWebhooksForTests);
+    if (why) return back("error", why);
+    await setChannel(db, cfg, s.org.id, kind, url, s.user.email);
+    await audit(s.org.id, s.user.email, "alerts-set", { channel: kind });
+    return back("done", `${name} alerts are on. Send a test to check.`);
   }));
 
   r.post("/settings/scim-off", guard("admin", async (_req, s) => {

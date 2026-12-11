@@ -16,6 +16,7 @@ import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedI
 import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
 import { machineApi } from "./machines.js";
 import { recordApi } from "./record.js";
+import { joinFromDirectory, newScimToken, scimApi, type DirectorySettings } from "./scim.js";
 import { answerApproval, APPROVAL_SELECT, approvalApi, expireApprovals, type ApprovalRequest } from "./approvals.js";
 import { approvalsBy, checkPolicy, latestPolicy, policyApi, policyState, publishPolicy, STARTER_POLICY, type PolicyVersion } from "./companyPolicy.js";
 
@@ -185,6 +186,11 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     }
     const user = await userFor(who);
     await applyGroupRoles(user.id, who);
+    // Listed in a company's directory: join it now, with the role from their directory groups.
+    await joinFromDirectory(db, directorySettings, audit, user.id, who, async (orgId) => {
+      const o = await orgById(orgId);
+      return o ? trustedEmail(who, o) : null;
+    });
     const token = randomToken();
     // How they signed in goes with the session, for the next step (joining or enrolling) to check.
     await db.query("INSERT INTO sessions (id_hash, user_id, expires_at, signin) VALUES ($1, $2, now() + ($3 || ' days')::interval, $4)", [sha256(token), user.id, String(SESSION_DAYS), JSON.stringify({ ...who, at: Date.now() })]);
@@ -208,6 +214,15 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
       return u;
     });
   }
+
+  const orgById = async (orgId: string): Promise<Org | null> => {
+    const row = (await db.query<{ id: string; name: string; slug: string; settings: unknown }>("SELECT id, name, slug, settings FROM organizations WHERE id = $1", [orgId]))[0];
+    return row ? orgOf(row) : null;
+  };
+  const directorySettings = async (orgId: string): Promise<DirectorySettings> => {
+    const o = await orgById(orgId);
+    return { entraTenant: o?.settings.entraTenant ?? null, groupRoles: o?.settings.groupRoles ?? [] };
+  };
 
   /** An address the sign-in vouches for: Google's when verified, Microsoft's only from the company's own tenant. */
   const trustedEmail = (who: SignedIn, org: Org): string | null => {
@@ -343,7 +358,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
           : ""}
         <section><h2>Members</h2><table><thead><tr><th>Person</th><th>Role</th><th>Machines</th><th>Joined</th></tr></thead><tbody>
           ${members.map((m) => html`<tr>
-            <td>${m.name || m.email}<small>${m.email}${m.source === "sso" ? " · joined with company sign-in" : ""}</small></td>
+            <td>${m.name || m.email}<small>${m.email}${m.source === "sso" ? " · joined with company sign-in" : m.source === "scim" ? " · from your directory" : ""}</small></td>
             <td>${m.id === s.user.id || (m.role === "owner" && s.role !== "owner")
               ? html`${ROLE_WORDS[m.role]}`
               : html`<form class="inline" method="post" action="/members/${m.id}/role"><select name="role" aria-label="Role for ${m.email}">${ROLES.filter(canSet).map((r) => html`<option value="${r}" ${r === m.role ? "selected" : ""}>${ROLE_WORDS[r]}</option>`)}</select>
@@ -407,6 +422,8 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
       // Their machines stop being trusted: they can't check in or send records any more.
       await t.query("UPDATE machines SET revoked_at = now() WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL", [s.org.id, target]);
       await t.query("DELETE FROM sessions WHERE user_id = $1 AND org_id = $2", [target, s.org.id]);
+      // Removed by hand: the company's directory doesn't bring them back.
+      await t.query("UPDATE scim_users SET excluded = true WHERE org_id = $1 AND user_id = $2", [s.org.id, target]);
     });
     await audit(s.org.id, s.user.email, "member-removed", { user: target, email: cur[0].email });
     return redirect("/people?done=" + encodeURIComponent(`Removed ${cur[0].email}, and stopped trusting their machines.`));
@@ -535,13 +552,37 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
   }));
 
   // --- Settings: enrolment and Entra ---
-  r.get("/settings", guard("admin", async (req, s) => {
+  const settingsPage = async (s: Session & { org: Org; role: Role }, o: { done?: string | null; error?: string | null; scimToken?: string } = {}) => {
     const st = s.org.settings;
+    const token = (await db.query<{ created_by: string; created_at: string; last_used_at: string | null }>("SELECT created_by, created_at, last_used_at FROM scim_tokens WHERE org_id = $1", [s.org.id]))[0];
+    const synced = (await db.query<{ people: number; active: number; joined: number; groups: number }>(
+      `SELECT (SELECT count(*)::int FROM scim_users WHERE org_id = $1) AS people, (SELECT count(*)::int FROM scim_users WHERE org_id = $1 AND active) AS active,
+              (SELECT count(*)::int FROM scim_users WHERE org_id = $1 AND user_id IS NOT NULL AND active) AS joined, (SELECT count(*)::int FROM scim_groups WHERE org_id = $1) AS groups`,
+      [s.org.id],
+    ))[0]!;
     return page(
       layout(
         frame(s, "Settings", "/settings"),
         html`<div class="head"><div><h1>Settings</h1><p class="lede">How people join ${s.org.name} and install Urd.</p></div></div>
-        ${notice("ok", req.query.get("done"))}${notice("bad", req.query.get("error"))}
+        ${notice("ok", o.done)}${notice("bad", o.error)}
+        <div class="card stack" style="margin-bottom:20px">
+          <h2>Directory sync (SCIM)</h2>
+          <p>Your company's directory adds people here, sets their role from their groups, and takes their access away when they leave. It works with Microsoft Entra ID, Okta, OneLogin and JumpCloud. People still sign in with Google or Microsoft.</p>
+          ${o.scimToken
+            ? html`<div class="notice ok stack"><strong>Copy this token now. It won't be shown again.</strong>
+                <pre class="cmd">${o.scimToken}</pre>
+                <p>In Entra: Enterprise applications → New application → Create your own → Provisioning → Automatic. Tenant URL: <strong>${cfg.publicUrl}/scim/v2</strong>, Secret token: the token above.</p></div>`
+            : ""}
+          ${token
+            ? html`<p>Turned on by ${token.created_by} ${when(token.created_at)}. ${token.last_used_at ? `Last sync ${when(token.last_used_at)}.` : "No sync yet."}</p>
+              <p>${synced.active} active ${synced.active === 1 ? "person" : "people"} in the directory (${synced.joined} signed in so far), ${synced.groups} group${synced.groups === 1 ? "" : "s"}.</p>`
+            : html`<p>Off. Address for your directory: <strong>${cfg.publicUrl}/scim/v2</strong></p>`}
+          <p class="hint">Roles come from the "Roles from groups" list below, by group ID or group name. A role you change by hand on the People page stays as you set it. Someone you remove by hand isn't added back by the directory. The directory never changes or removes owners.</p>
+          <div class="row">
+            <form method="post" action="/settings/scim-token"><button class="btn ${token ? "" : "go"}" type="submit">${token ? "Make a new token" : "Turn on and make a token"}</button></form>
+            ${token ? html`<form method="post" action="/settings/scim-off"><button class="btn" type="submit">Turn off</button></form>` : ""}
+          </div>
+        </div>
         <form class="stack" method="post" action="/settings">
           <div class="card stack">
             <h2>Enrolment with company accounts</h2>
@@ -554,13 +595,27 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
             <h2>Microsoft Entra ID (Active Directory)</h2>
             <label>Your company's tenant ID<span class="hint">In the Entra admin centre, under Overview. Only accounts from this tenant may join with Microsoft.</span>
               <input type="text" name="entraTenant" value="${st.entraTenant ?? ""}" pattern="[0-9a-fA-F-]{36}" placeholder="00000000-0000-0000-0000-000000000000"></label>
-            <label>Roles from Entra groups<span class="hint">One per line: a group's object ID, then the role. For example: 3f2a…c9 approver. Groups have to be included in sign-in tokens (Token configuration → Add groups claim).</span>
+            <label>Roles from groups<span class="hint">One per line: a group, then the role. For example: 3f2a…c9 approver. For Microsoft sign-in, use the group's object ID and include groups in sign-in tokens (Token configuration → Add groups claim). For directory sync, the group's ID or its name works.</span>
               <textarea name="groupRoles" rows="4">${st.groupRoles.map((g) => `${g.group} ${g.role}`).join("\n")}</textarea></label>
           </div>
           <button class="btn go" type="submit">Save</button>
         </form>`,
       ),
     );
+  };
+  r.get("/settings", guard("admin", async (req, s) => settingsPage(s, { done: req.query.get("done"), error: req.query.get("error") })));
+
+  r.post("/settings/scim-token", guard("admin", async (_req, s) => {
+    const had = (await db.query("SELECT 1 FROM scim_tokens WHERE org_id = $1", [s.org.id])).length > 0;
+    const token = await newScimToken(db, s.org.id, s.user.email);
+    await audit(s.org.id, s.user.email, had ? "directory-token-replaced" : "directory-sync-on");
+    return settingsPage(s, { scimToken: token, done: had ? "New token made. The old one stopped working; put this one in your directory." : null });
+  }));
+
+  r.post("/settings/scim-off", guard("admin", async (_req, s) => {
+    await db.query("DELETE FROM scim_tokens WHERE org_id = $1", [s.org.id]);
+    await audit(s.org.id, s.user.email, "directory-sync-off");
+    return redirect("/settings?done=" + encodeURIComponent("Directory sync is off. People already here keep their access."));
   }));
 
   r.post("/settings", guard("admin", async (req, s) => {
@@ -571,8 +626,11 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
     if (tenant && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(tenant)) return redirect("/settings?error=" + encodeURIComponent("The tenant ID is 36 characters, like 00000000-0000-0000-0000-000000000000."));
     const groupRoles: OrgSettings["groupRoles"] = [];
     for (const line of (f.get("groupRoles") ?? "").split("\n").map((l) => l.trim()).filter(Boolean)) {
-      const [group, role] = line.split(/\s+/);
-      if (!group || !role || !ROLES.includes(role as Role) || role === "owner") return redirect("/settings?error=" + encodeURIComponent(`"${line}": write a group ID, a space, then admin, approver, viewer or member.`));
+      // The role is the last word, so a group name can have spaces: "Urd Approvers approver".
+      const cut = line.search(/\s+\S+$/);
+      const group = cut > 0 ? line.slice(0, cut).trim() : "";
+      const role = cut > 0 ? line.slice(cut).trim() : "";
+      if (!group || !role || !ROLES.includes(role as Role) || role === "owner") return redirect("/settings?error=" + encodeURIComponent(`"${line}": write a group ID or name, a space, then admin, approver, viewer or member.`));
       groupRoles.push({ group, role: role as Role });
     }
     const settings: OrgSettings = { domains, entraTenant: tenant, selfEnroll: f.get("selfEnroll") === "on", groupRoles };
@@ -832,6 +890,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
   recordApi(r, db, { audit });
   policyApi(r, db);
   approvalApi(r, db, cfg, { audit, send: mail, log });
+  scimApi(r, db, cfg, { audit, settings: directorySettings, log });
 
   return { router: r };
 }

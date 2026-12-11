@@ -178,6 +178,47 @@ const STEPS: string[] = [
   );
   CREATE INDEX approvals_waiting ON approval_requests (org_id, status, expires_at);
   `,
+  // 6: directory sync (SCIM). The company's directory says who's in and which groups they're in.
+  `
+  CREATE TABLE scim_tokens (
+    org_id text PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz
+  );
+  CREATE TABLE scim_users (
+    id text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    external_id text,
+    user_name text NOT NULL,
+    email text NOT NULL DEFAULT '',
+    display_name text NOT NULL DEFAULT '',
+    given_name text NOT NULL DEFAULT '',
+    family_name text NOT NULL DEFAULT '',
+    active boolean NOT NULL DEFAULT true,
+    -- The person here, once their sign-in has been matched to this directory entry.
+    user_id text REFERENCES users(id) ON DELETE SET NULL,
+    -- An admin removed them here by hand: the directory doesn't bring them back.
+    excluded boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE UNIQUE INDEX scim_users_name ON scim_users (org_id, lower(user_name));
+  CREATE TABLE scim_groups (
+    id text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    external_id text,
+    display_name text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE scim_members (
+    group_id text NOT NULL REFERENCES scim_groups(id) ON DELETE CASCADE,
+    scim_user_id text NOT NULL REFERENCES scim_users(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, scim_user_id)
+  );
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

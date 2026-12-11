@@ -11,7 +11,9 @@ Private. The part of Urd that companies pay for: one place to see and control Ur
 
 - **Approvals by role.** With `approvals: by: approvers` in the company policy, actions that need a yes go to the company's approvers here instead of the person at the machine. Nobody can approve their own machine's requests. Answers are signed with the company's key and bound to the exact request.
 
-Coming next: automatic user sync (SCIM).
+- **Directory sync (SCIM 2.0).** Microsoft Entra ID, Okta, OneLogin or JumpCloud add people, set roles from groups, and take access away when someone leaves: their machines stop being trusted at once. Directory entries are matched to sign-ins by Microsoft account id or a vouched address, never by merging accounts. Owners are never changed by the directory.
+
+Coming next: SAML sign-in.
 
 ## Running it
 

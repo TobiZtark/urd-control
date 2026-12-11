@@ -501,7 +501,7 @@ export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) =>
       if (!m.last_seen) return html`<span class="pill warn">Not checked in yet</span>`;
       const quiet = Date.now() - new Date(m.last_seen).getTime() > 15 * 60_000;
       if (quiet) return html`<span class="pill warn">Quiet</span>`;
-      if (m.status.daemon === false) return html`<span class="pill bad">Urd not running</span>`;
+      if (m.status.daemon === false) return html`<span class="pill bad">Urd stopped</span>`;
       return html`<span class="pill ok">Fine</span>`;
     };
     return page(

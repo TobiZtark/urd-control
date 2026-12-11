@@ -104,6 +104,10 @@ const STEPS: string[] = [
   );
   CREATE INDEX audit_org ON audit (org_id, id DESC);
   `,
+  // 2: telling admins once when a machine goes quiet or Urd stops on it
+  `
+  ALTER TABLE machines ADD COLUMN alerted_at timestamptz;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<number> {

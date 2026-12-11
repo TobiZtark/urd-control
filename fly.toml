@@ -1,0 +1,22 @@
+# The hosted control centre on Fly.io.
+#   fly apps create <name>
+#   fly postgres create, then fly postgres attach (sets DATABASE_URL)
+#   fly secrets set PUBLIC_URL=https://<name>.fly.dev GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… MICROSOFT_CLIENT_ID=… MICROSOFT_CLIENT_SECRET=… RESEND_API_KEY=…
+#   fly deploy
+app = "urd-control"
+primary_region = "yyz"
+
+[build]
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"

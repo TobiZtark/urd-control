@@ -1,0 +1,26 @@
+{
+  "name": "urd-control",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Urd's control centre: companies, enrolment, machines, records, policy and approvals across a fleet",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "start": "node dist/src/main.js",
+    "test": "npm run build && node --no-warnings --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "jose": "^6.3.1",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3"
+  }
+}

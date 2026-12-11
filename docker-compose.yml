@@ -1,0 +1,28 @@
+# Running your own control centre: the app and a Postgres database.
+#   1. Copy .env.example to .env and fill it in.
+#   2. docker compose up -d
+# Put it behind HTTPS (your load balancer or a reverse proxy) and set PUBLIC_URL to that address.
+services:
+  control:
+    image: ghcr.io/tobiztark/urd-control:latest
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://urd:${POSTGRES_PASSWORD}@db:5432/urd
+    ports: ["8080:8080"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: urd
+      POSTGRES_DB: urd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U urd"]
+      interval: 5s
+    restart: unless-stopped
+volumes:
+  db:

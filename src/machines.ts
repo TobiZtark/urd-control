@@ -1,0 +1,126 @@
+/**
+ * The machines' side: joining a company, and checking in.
+ *
+ * A machine joins with a one-time command an admin or its owner got from the control centre.
+ * It sends the public half of a key it made for itself; every request after that is signed
+ * with the private half, which never leaves the machine. Each signed request carries a time
+ * that must be later than the last one, so a recorded request can't be sent again.
+ */
+import crypto from "node:crypto";
+import type { Config } from "./config.js";
+import type { Db } from "./db.js";
+import { json, type Req, type Res, type Router } from "./http.js";
+
+export const HEARTBEAT_SECONDS = 60;
+/** How far a machine's clock may be from ours. */
+const CLOCK_SKEW_MS = 5 * 60_000;
+
+const sha256 = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
+
+/** What a machine signs: the request, its time, and a fingerprint of its body. */
+export function signingText(method: string, path: string, time: string, body: string): string {
+  return `${method}\n${path}\n${time}\n${sha256(body)}`;
+}
+
+export interface Machine {
+  id: string;
+  org_id: string;
+  user_id: string | null;
+  hostname: string;
+  public_key: string;
+  revoked_at: string | null;
+}
+
+/** Check a signed request. Returns the machine, or an answer to send back instead. */
+export async function verifyMachine(db: Db, req: Req): Promise<Machine | Res> {
+  const id = String(req.headers["x-urd-machine"] ?? "");
+  const time = String(req.headers["x-urd-time"] ?? "");
+  const sig = String(req.headers["x-urd-signature"] ?? "");
+  if (!id || !/^\d{13}$/.test(time) || !sig) return json(401, { error: "Not signed" });
+  const m = (await db.query<Machine & { last_signed: string }>("SELECT id, org_id, user_id, hostname, public_key, revoked_at, last_signed FROM machines WHERE id = $1", [id]))[0];
+  if (!m) return json(401, { error: "Unknown machine" });
+  if (m.revoked_at) return json(403, { error: "This machine was removed from the company", revoked: true });
+  const t = Number(time);
+  if (Math.abs(Date.now() - t) > CLOCK_SKEW_MS) return json(401, { error: "The machine's clock is more than 5 minutes out", serverTime: Date.now() });
+  let ok = false;
+  try {
+    const key = crypto.createPublicKey({ key: Buffer.from(m.public_key, "base64"), format: "der", type: "spki" });
+    ok = crypto.verify(null, Buffer.from(signingText(req.method, req.path, time, req.body)), key, Buffer.from(sig, "base64"));
+  } catch {
+    ok = false;
+  }
+  if (!ok) return json(401, { error: "Bad signature" });
+  // Strictly later than the last accepted request: a replayed one is refused.
+  const moved = await db.query("UPDATE machines SET last_signed = $2 WHERE id = $1 AND last_signed < $2 RETURNING id", [id, t]);
+  if (!moved.length) return json(409, { error: "Already seen" });
+  return m;
+}
+
+const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+
+export function machineApi(r: Router, db: Db, cfg: Config, h: { audit: (orgId: string, actor: string, action: string, detail?: Record<string, unknown>) => Promise<unknown> }) {
+  r.post("/api/v1/enroll", async (req) => {
+    let b: Record<string, unknown>;
+    try {
+      b = JSON.parse(req.body) as Record<string, unknown>;
+    } catch {
+      return json(400, { error: "Bad request" });
+    }
+    const token = str(b.token, 200);
+    const publicKey = str(b.publicKey, 200);
+    try {
+      const k = crypto.createPublicKey({ key: Buffer.from(publicKey, "base64"), format: "der", type: "spki" });
+      if (k.asymmetricKeyType !== "ed25519") throw new Error();
+    } catch {
+      return json(400, { error: "The machine's key must be an Ed25519 public key" });
+    }
+    const machineId = `mch_${crypto.randomBytes(10).toString("base64url")}`;
+    // One use: the token is spent in the same step that adds the machine.
+    const used = await db.tx(async (t) => {
+      const row = (await t.query<{ org_id: string; user_id: string }>(
+        "UPDATE enroll_tokens SET used_at = now(), machine_id = $2 WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING org_id, user_id",
+        [sha256(token), machineId],
+      ))[0];
+      if (!row) return null;
+      // Still a member? Removed people's commands stop working.
+      if (!(await t.query("SELECT 1 FROM memberships WHERE org_id = $1 AND user_id = $2", [row.org_id, row.user_id])).length) return null;
+      await t.query(
+        "INSERT INTO machines (id, org_id, user_id, hostname, os, urd_version, public_key) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        [machineId, row.org_id, row.user_id, str(b.hostname, 120) || "unnamed", str(b.os, 120), str(b.urdVersion, 40), publicKey],
+      );
+      return row;
+    });
+    if (!used) return json(403, { error: "This command was already used, or it expired. Get a new one from the control centre." });
+    const org = (await db.query<{ name: string }>("SELECT name FROM organizations WHERE id = $1", [used.org_id]))[0]!;
+    const who = (await db.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [used.user_id]))[0];
+    await h.audit(used.org_id, who?.email ?? used.user_id, "machine-enrolled", { machine: machineId, hostname: str(b.hostname, 120) });
+    return json(200, { machineId, org: { id: used.org_id, name: org.name }, controlUrl: cfg.publicUrl, heartbeatSeconds: HEARTBEAT_SECONDS });
+  });
+
+  r.post("/api/v1/heartbeat", async (req) => {
+    const m = await verifyMachine(db, req);
+    if ("status" in m && "body" in m) return m;
+    const machine = m as Machine;
+    let b: Record<string, unknown> = {};
+    try {
+      b = JSON.parse(req.body || "{}") as Record<string, unknown>;
+    } catch {
+      return json(400, { error: "Bad request" });
+    }
+    const st = (b.status && typeof b.status === "object" ? b.status : {}) as Record<string, unknown>;
+    // Keep only what's shown, in known shapes: this is a machine talking, not a person.
+    const status = {
+      daemon: st.daemon === true,
+      frozen: st.frozen === true,
+      agents: typeof st.agents === "number" ? Math.min(Math.max(0, Math.round(st.agents)), 1000) : undefined,
+      unchecked: typeof st.unchecked === "number" ? Math.min(Math.max(0, Math.round(st.unchecked)), 1000) : undefined,
+      recordSeq: typeof st.recordSeq === "number" ? st.recordSeq : undefined,
+      policy: str(st.policy, 80) || undefined,
+    };
+    await db.query(
+      "UPDATE machines SET last_seen = now(), status = $2, urd_version = COALESCE(NULLIF($3, ''), urd_version), os = COALESCE(NULLIF($4, ''), os), hostname = COALESCE(NULLIF($5, ''), hostname) WHERE id = $1",
+      [machine.id, JSON.stringify(status), str(b.urdVersion, 40), str(b.os, 120), str(b.hostname, 120)],
+    );
+    return json(200, { ok: true, heartbeatSeconds: HEARTBEAT_SECONDS });
+  });
+}

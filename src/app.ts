@@ -1,0 +1,606 @@
+/**
+ * The control centre: companies, people, sign-in, enrolment and machines.
+ *
+ * Who can do what is decided here, on the server, for every request: the pages only show what
+ * a role may do. Every change is written to the company's activity log.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Config } from "./config.js";
+import type { Db } from "./db.js";
+import { cookie, form, html, json, page, redirect, Router, text, type Req, type Res } from "./http.js";
+import type { Mailer } from "./mail.js";
+import { finishSignIn, randomToken, startSignIn, type ProviderName, type SignedIn } from "./oidc.js";
+import { layout, notice, ROLE_HINTS, ROLE_WORDS, ROLES, when, type Role } from "./views.js";
+import { machineApi } from "./machines.js";
+
+export interface OrgSettings {
+  /** Google Workspace domains whose people may enrol themselves. */
+  domains: string[];
+  /** The company's Microsoft Entra tenant id: only its accounts may enrol themselves. */
+  entraTenant: string | null;
+  /** Let people with a company account enrol without an invitation. */
+  selfEnroll: boolean;
+  /** Entra group id → role, applied when people sign in with Microsoft. */
+  groupRoles: Array<{ group: string; role: Role }>;
+}
+export const DEFAULT_SETTINGS: OrgSettings = { domains: [], entraTenant: null, selfEnroll: false, groupRoles: [] };
+
+export interface Org {
+  id: string;
+  name: string;
+  slug: string;
+  settings: OrgSettings;
+}
+interface User {
+  id: string;
+  email: string;
+  name: string;
+}
+interface Session {
+  user: User;
+  idHash: string;
+  org: Org | null;
+  role: Role | null;
+  /** How they signed in this time, kept with the session for 30 minutes. */
+  signin: (SignedIn & { at: number }) | null;
+}
+
+const SESSION_DAYS = 14;
+export const sha256 = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
+const id = (prefix: string) => `${prefix}_${crypto.randomBytes(10).toString("base64url")}`;
+const RANK: Record<Role, number> = { member: 0, viewer: 1, approver: 2, admin: 3, owner: 4 };
+export const atLeast = (r: Role | null, min: Role) => !!r && RANK[r] >= RANK[min];
+
+export interface App {
+  router: Router;
+}
+
+export function createApp(cfg: Config, db: Db, mail: Mailer, log: (s: string) => void = () => {}): App {
+  const r = new Router();
+  const secure = cfg.publicUrl.startsWith("https://");
+  const COOKIE = secure ? "__Host-urd" : "urd_session";
+  const publicOrigin = new URL(cfg.publicUrl).origin;
+
+  // --- Static files ---
+  // dist/src/app.js → the project folder's public/
+  const pub = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "public");
+  const TYPES: Record<string, string> = { ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+  const staticFile = (file: string): Res => {
+    const p = path.join(pub, file);
+    if (!p.startsWith(pub + path.sep) || !fs.existsSync(p)) return text(404, "Not found");
+    return { status: 200, headers: { "content-type": TYPES[path.extname(p)] ?? "application/octet-stream", "cache-control": "public, max-age=3600" }, body: fs.readFileSync(p) };
+  };
+  r.get("/app.css", () => staticFile("app.css"));
+  r.get("/fonts/:file", (q) => staticFile(path.join("fonts", q.params.file!)));
+  r.get("/healthz", async () => (await db.query("SELECT 1"), json(200, { ok: true })));
+
+  // --- Helpers ---
+  const audit = (orgId: string, actor: string, action: string, detail: Record<string, unknown> = {}) =>
+    db.query("INSERT INTO audit (org_id, actor, action, detail) VALUES ($1, $2, $3, $4)", [orgId, actor, action, JSON.stringify(detail)]);
+
+  const orgOf = (row: { id: string; name: string; slug: string; settings: unknown }): Org => ({
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    settings: { ...DEFAULT_SETTINGS, ...((row.settings as Partial<OrgSettings>) ?? {}) },
+  });
+
+  async function session(req: Req): Promise<Session | null> {
+    const token = req.cookies[COOKIE];
+    if (!token) return null;
+    const idHash = sha256(token);
+    const rows = await db.query<{ user_id: string; email: string; name: string; org_id: string | null; signin: (SignedIn & { at: number }) | null }>(
+      "SELECT s.user_id, u.email, u.name, s.org_id, s.signin FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1 AND s.expires_at > now()",
+      [idHash],
+    );
+    const s = rows[0];
+    if (!s) return null;
+    let org: Org | null = null;
+    let role: Role | null = null;
+    const m = await db.query<{ id: string; name: string; slug: string; settings: unknown; role: Role }>(
+      `SELECT o.id, o.name, o.slug, o.settings, m.role FROM memberships m JOIN organizations o ON o.id = m.org_id
+       WHERE m.user_id = $1 ORDER BY (o.id = $2) DESC, m.created_at LIMIT 1`,
+      [s.user_id, s.org_id ?? ""],
+    );
+    if (m[0]) {
+      org = orgOf(m[0]);
+      role = m[0].role;
+    }
+    const signin = s.signin && Date.now() - s.signin.at < 30 * 60_000 ? s.signin : null;
+    return { user: { id: s.user_id, email: s.email, name: s.name }, idHash, org, role, signin };
+  }
+
+  /** Changes come only from the control centre's own pages: browsers always send Origin with a form POST. */
+  const fromHere = (req: Req) => req.headers.origin === publicOrigin;
+
+  type Guarded = (req: Req, s: Session & { org: Org; role: Role }) => Promise<Res> | Res;
+  /** Signed in, in a company, with at least this role; and for changes, from these pages. */
+  const guard = (min: Role, h: Guarded) => async (req: Req): Promise<Res> => {
+    const s = await session(req);
+    if (!s) return redirect(`/signin?next=${encodeURIComponent(req.path)}`);
+    if (!s.org || !s.role) return redirect("/");
+    if (req.method === "POST" && !fromHere(req)) return text(403, "This change has to come from the control centre's own pages.");
+    if (!atLeast(s.role, min)) return page(layout({ title: "Not allowed", user: s.user, org: s.org, role: s.role }, html`<h1>You can't see this page</h1><p class="lede">It needs the ${ROLE_WORDS[min]} role or above. Ask an admin of ${s.org.name}.</p>`), 403);
+    return h(req, s as Session & { org: Org; role: Role });
+  };
+
+  const frame = (s: Session, title: string, here?: string) => ({ title, user: s.user, org: s.org, role: s.role, here });
+
+  // --- Sign-in ---
+  const providers = (["google", "microsoft"] as ProviderName[]).filter((p) => cfg.providers[p]);
+  const LABEL: Record<ProviderName, string> = { google: "Google", microsoft: "Microsoft" };
+  const safeNext = (n: string | null) => (n && n.startsWith("/") && !n.startsWith("//") && !n.startsWith("/\\") ? n : "/");
+
+  r.get("/signin", async (req) => {
+    const next = safeNext(req.query.get("next"));
+    const error = req.query.get("error");
+    return page(
+      layout(
+        { title: "Sign in" },
+        html`<div class="signin card stack">
+          <h1>Urd</h1>
+          <p class="lede">See and control what AI agents do on your company's machines.</p>
+          ${notice("bad", error)}
+          ${providers.length
+            ? providers.map((p) => html`<a class="btn ${p === providers[0] ? "go" : ""}" href="/login/${p}?next=${encodeURIComponent(next)}">Sign in with ${LABEL[p]}</a>`)
+            : html`<p class="notice bad">No sign-in is set up yet. Set GOOGLE_CLIENT_ID or MICROSOFT_CLIENT_ID; see the README.</p>`}
+        </div>`,
+      ),
+    );
+  });
+
+  r.get("/login/:provider", async (req) => {
+    const name = req.params.provider as ProviderName;
+    const p = cfg.providers[name];
+    if (!p) return text(404, "Not found");
+    const start = startSignIn(p, `${cfg.publicUrl}/auth/${name}`);
+    await db.query("DELETE FROM login_states WHERE created_at < now() - interval '15 minutes'");
+    await db.query("INSERT INTO login_states (state, provider, verifier, nonce, next) VALUES ($1, $2, $3, $4, $5)", [start.state, name, start.verifier, start.nonce, safeNext(req.query.get("next"))]);
+    return redirect(start.url);
+  });
+
+  r.get("/auth/:provider", async (req) => {
+    const name = req.params.provider as ProviderName;
+    const p = cfg.providers[name];
+    if (!p) return text(404, "Not found");
+    const state = req.query.get("state") ?? "";
+    const rows = await db.query<{ verifier: string; nonce: string; next: string; provider: string }>(
+      "DELETE FROM login_states WHERE state = $1 AND created_at > now() - interval '15 minutes' RETURNING verifier, nonce, next, provider",
+      [state],
+    );
+    const st = rows[0];
+    if (!st || st.provider !== name) return redirect("/signin?error=" + encodeURIComponent("That sign-in took too long or was already used. Try again."));
+    if (req.query.get("error")) return redirect("/signin?error=" + encodeURIComponent(`${LABEL[name]} didn't sign you in: ${req.query.get("error_description") ?? req.query.get("error")}`));
+    let who: SignedIn;
+    try {
+      who = await finishSignIn(name, p, `${cfg.publicUrl}/auth/${name}`, req.query.get("code") ?? "", st.verifier, st.nonce);
+    } catch (e) {
+      return redirect("/signin?error=" + encodeURIComponent((e as Error).message));
+    }
+    const user = await userFor(who);
+    await applyGroupRoles(user.id, who);
+    const token = randomToken();
+    // How they signed in goes with the session, for the next step (joining or enrolling) to check.
+    await db.query("INSERT INTO sessions (id_hash, user_id, expires_at, signin) VALUES ($1, $2, now() + ($3 || ' days')::interval, $4)", [sha256(token), user.id, String(SESSION_DAYS), JSON.stringify({ ...who, at: Date.now() })]);
+    return redirect(st.next, { "set-cookie": cookie(COOKIE, token, { maxAge: SESSION_DAYS * 86400, secure }) });
+  });
+
+  async function userFor(who: SignedIn): Promise<User> {
+    return db.tx(async (t) => {
+      const found = await t.query<User>(
+        "SELECT u.id, u.email, u.name FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = $1 AND i.tenant = $2 AND i.subject = $3",
+        [who.provider, who.tenant, who.subject],
+      );
+      if (found[0]) {
+        await t.query("UPDATE users SET name = $2 WHERE id = $1 AND name = ''", [found[0].id, who.name]);
+        return found[0];
+      }
+      // A new account: always a new person. Linking accounts by email is how takeovers happen.
+      const u: User = { id: id("usr"), email: who.email, name: who.name };
+      await t.query("INSERT INTO users (id, email, name) VALUES ($1, $2, $3)", [u.id, u.email, u.name]);
+      await t.query("INSERT INTO identities (provider, tenant, subject, user_id, email) VALUES ($1, $2, $3, $4, $5)", [who.provider, who.tenant, who.subject, u.id, who.email]);
+      return u;
+    });
+  }
+
+  /** An address the sign-in vouches for: Google's when verified, Microsoft's only from the company's own tenant. */
+  const trustedEmail = (who: SignedIn, org: Org): string | null => {
+    if (who.provider === "google") return who.emailVerified ? who.email.toLowerCase() : null;
+    return org.settings.entraTenant && who.tenant === org.settings.entraTenant ? who.email.toLowerCase() : null;
+  };
+
+  /** Entra groups decide roles for people who joined through company sign-in. Never touches owners. */
+  async function applyGroupRoles(userId: string, who: SignedIn) {
+    if (who.provider !== "microsoft" || !who.groups) return;
+    const orgs = await db.query<{ id: string; settings: unknown; role: Role; source: string }>(
+      "SELECT o.id, o.settings, m.role, m.source FROM memberships m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = $1",
+      [userId],
+    );
+    for (const o of orgs) {
+      const st = orgOf({ id: o.id, name: "", slug: "", settings: o.settings }).settings;
+      if (st.entraTenant !== who.tenant || o.source !== "sso" || o.role === "owner") continue;
+      const role = roleFromGroups(st, who.groups) ?? "member";
+      if (role !== o.role) {
+        await db.query("UPDATE memberships SET role = $3 WHERE org_id = $1 AND user_id = $2", [o.id, userId, role]);
+        await audit(o.id, who.email, "role-from-groups", { user: userId, from: o.role, to: role });
+      }
+    }
+  }
+  const roleFromGroups = (st: OrgSettings, groups: string[] | undefined): Role | null => {
+    let best: Role | null = null;
+    for (const g of st.groupRoles) if (groups?.includes(g.group) && g.role !== "owner" && (!best || RANK[g.role] > RANK[best])) best = g.role;
+    return best;
+  };
+
+  r.post("/logout", async (req) => {
+    const s = await session(req);
+    if (s) await db.query("DELETE FROM sessions WHERE id_hash = $1", [s.idHash]);
+    return redirect("/signin", { "set-cookie": cookie(COOKIE, "", { maxAge: 0, secure }) });
+  });
+
+  // --- Home: create a company, or the overview ---
+  r.get("/", async (req) => {
+    const s = await session(req);
+    if (!s) return redirect("/signin");
+    if (!s.org) {
+      return page(
+        layout(
+          frame(s, "Get started"),
+          cfg.openSignup
+            ? html`<div class="head"><div><h1>Set up your company</h1><p class="lede">Create your company's control centre. You'll be its owner, and can invite others next.</p></div></div>
+              <form class="card stack" method="post" action="/orgs">
+                <label>Company name<input type="text" name="name" required maxlength="80" autocomplete="organization"></label>
+                <button class="btn go" type="submit">Create</button>
+              </form>`
+            : html`<h1>You're not in a company yet</h1><p class="lede">Ask an admin to invite ${s.user.email}, or use the enrolment link your company gave you.</p>`,
+        ),
+      );
+    }
+    const [m] = await db.query<{ total: number; seen: number; quiet: number; revoked: number }>(
+      `SELECT count(*) FILTER (WHERE revoked_at IS NULL)::int AS total,
+              count(*) FILTER (WHERE revoked_at IS NULL AND last_seen > now() - interval '15 minutes')::int AS seen,
+              count(*) FILTER (WHERE revoked_at IS NULL AND (last_seen IS NULL OR last_seen <= now() - interval '15 minutes'))::int AS quiet,
+              count(*) FILTER (WHERE revoked_at IS NOT NULL)::int AS revoked
+         FROM machines WHERE org_id = $1 ${s.role === "member" ? "AND user_id = $2" : ""}`,
+      s.role === "member" ? [s.org.id, s.user.id] : [s.org.id],
+    );
+    const [p] = await db.query<{ people: number }>("SELECT count(*)::int AS people FROM memberships WHERE org_id = $1", [s.org.id]);
+    return page(
+      layout(
+        frame(s, "Overview", "/"),
+        html`<div class="head"><div><h1>${s.org.name}</h1><p class="lede">${m!.total ? "Machines running Urd, and how they're doing." : "No machines yet. Install Urd on the first one to see it here."}</p></div>
+          <a class="btn go" href="/install">Add a machine</a></div>
+        <div class="counts">
+          <div><b>${m!.total}</b><span>machines</span></div>
+          <div><b>${m!.seen}</b><span>checked in recently</span></div>
+          <div class="${m!.quiet ? "warn" : ""}"><b>${m!.quiet}</b><span>not heard from in 15 minutes</span></div>
+          ${atLeast(s.role, "viewer") ? html`<div><b>${p!.people}</b><span>people</span></div>` : ""}
+        </div>`,
+      ),
+    );
+  });
+
+  r.post("/orgs", async (req) => {
+    const s = await session(req);
+    if (!s) return redirect("/signin");
+    if (!fromHere(req)) return text(403, "This change has to come from the control centre's own pages.");
+    if (!cfg.openSignup) return text(403, "Creating companies is turned off here.");
+    const name = (form(req).get("name") ?? "").trim().slice(0, 80);
+    if (!name) return redirect("/");
+    const org: Org = { id: id("org"), name, slug: await freeSlug(name), settings: DEFAULT_SETTINGS };
+    await db.tx(async (t) => {
+      await t.query("INSERT INTO organizations (id, name, slug, settings) VALUES ($1, $2, $3, $4)", [org.id, org.name, org.slug, JSON.stringify(org.settings)]);
+      await t.query("INSERT INTO memberships (org_id, user_id, role, source) VALUES ($1, $2, 'owner', 'owner')", [org.id, s.user.id]);
+      await t.query("UPDATE sessions SET org_id = $2 WHERE id_hash = $1", [s.idHash, org.id]);
+    });
+    await audit(org.id, s.user.email, "company-created", { name });
+    return redirect("/");
+  });
+
+  async function freeSlug(name: string): Promise<string> {
+    const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "company";
+    for (let i = 0; ; i++) {
+      const slug = i ? `${base}-${i + 1}` : base;
+      if (!(await db.query("SELECT 1 FROM organizations WHERE slug = $1", [slug])).length) return slug;
+    }
+  }
+
+  // --- People: members and invitations ---
+  r.get("/people", guard("admin", async (req, s) => {
+    const members = await db.query<{ id: string; email: string; name: string; role: Role; source: string; created_at: string; machines: number }>(
+      `SELECT u.id, u.email, u.name, m.role, m.source, m.created_at,
+              (SELECT count(*)::int FROM machines x WHERE x.org_id = m.org_id AND x.user_id = u.id AND x.revoked_at IS NULL) AS machines
+         FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 ORDER BY m.created_at`,
+      [s.org.id],
+    );
+    const invites = await db.query<{ id: string; email: string; role: Role; created_at: string; expires_at: string }>(
+      "SELECT id, email, role, created_at, expires_at FROM invites WHERE org_id = $1 AND accepted_at IS NULL AND expires_at > now() ORDER BY created_at DESC",
+      [s.org.id],
+    );
+    const canSet = (r: Role) => r !== "owner" || s.role === "owner";
+    return page(
+      layout(
+        frame(s, "People", "/people"),
+        html`<div class="head"><div><h1>People</h1><p class="lede">Who can use ${s.org.name}'s control centre, and what they can do.</p></div></div>
+        ${notice("ok", req.query.get("done"))}${notice("bad", req.query.get("error"))}
+        <section><h2>Invite someone</h2>
+          <form class="card row" method="post" action="/invites">
+            <label style="flex:1 1 280px">Email<input type="email" name="email" required autocomplete="off"></label>
+            <label>Role<select name="role">${ROLES.filter(canSet).map((r) => html`<option value="${r}" ${r === "member" ? "selected" : ""}>${ROLE_WORDS[r]}: ${ROLE_HINTS[r]}</option>`)}</select></label>
+            <button class="btn go" type="submit">Send invitation</button>
+          </form></section>
+        ${invites.length
+          ? html`<section><h2>Waiting to join</h2><table><thead><tr><th>Email</th><th>Role</th><th>Sent</th><th></th></tr></thead><tbody>
+            ${invites.map((i) => html`<tr><td>${i.email}</td><td>${ROLE_WORDS[i.role]}</td><td>${when(i.created_at)}<small>Expires ${when(i.expires_at)}</small></td>
+              <td><form class="inline" method="post" action="/invites/${i.id}/cancel"><button class="btn small danger" type="submit">Cancel</button></form></td></tr>`)}
+            </tbody></table></section>`
+          : ""}
+        <section><h2>Members</h2><table><thead><tr><th>Person</th><th>Role</th><th>Machines</th><th>Joined</th></tr></thead><tbody>
+          ${members.map((m) => html`<tr>
+            <td>${m.name || m.email}<small>${m.email}${m.source === "sso" ? " · joined with company sign-in" : ""}</small></td>
+            <td>${m.id === s.user.id || (m.role === "owner" && s.role !== "owner")
+              ? html`${ROLE_WORDS[m.role]}`
+              : html`<form class="inline" method="post" action="/members/${m.id}/role"><select name="role" aria-label="Role for ${m.email}">${ROLES.filter(canSet).map((r) => html`<option value="${r}" ${r === m.role ? "selected" : ""}>${ROLE_WORDS[r]}</option>`)}</select>
+                  <button class="btn small" type="submit">Change</button></form>
+                <form class="inline" method="post" action="/members/${m.id}/remove"><button class="btn small danger" type="submit">Remove</button></form>`}</td>
+            <td>${m.machines}</td><td>${when(m.created_at)}</td></tr>`)}
+        </tbody></table></section>`,
+      ),
+    );
+  }));
+
+  r.post("/invites", guard("admin", async (req, s) => {
+    const f = form(req);
+    const email = (f.get("email") ?? "").trim().toLowerCase();
+    const role = f.get("role") as Role;
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !ROLES.includes(role)) return redirect("/people?error=" + encodeURIComponent("Enter an email address and a role."));
+    if (role === "owner" && s.role !== "owner") return redirect("/people?error=" + encodeURIComponent("Only an owner can invite another owner."));
+    const token = randomToken();
+    const inviteId = id("inv");
+    await db.query("INSERT INTO invites (id, org_id, email, role, token_hash, created_by, expires_at) VALUES ($1, $2, $3, $4, $5, $6, now() + interval '7 days')", [inviteId, s.org.id, email, role, sha256(token), s.user.id]);
+    await audit(s.org.id, s.user.email, "invited", { email, role });
+    try {
+      await mail({
+        to: email,
+        subject: `${s.user.name || s.user.email} invited you to ${s.org.name} on Urd`,
+        text: `${s.user.name || s.user.email} invited you to join ${s.org.name}'s Urd control centre as ${ROLE_WORDS[role].toLowerCase()}.\n\nUrd checks what AI agents do on your computer and asks before anything risky.\n\nJoin, and install Urd on your machine:\n${cfg.publicUrl}/join/${token}\n\nThis link works once and expires in 7 days. If you weren't expecting it, you can ignore this email.`,
+      });
+    } catch (e) {
+      log(`invite email to ${email} failed: ${(e as Error).message}`);
+      return redirect("/people?error=" + encodeURIComponent(`The invitation was saved, but the email couldn't be sent. Send them this link yourself: ${cfg.publicUrl}/join/${token}`));
+    }
+    return redirect("/people?done=" + encodeURIComponent(`Invitation sent to ${email}.`));
+  }));
+
+  r.post("/invites/:id/cancel", guard("admin", async (req, s) => {
+    const rows = await db.query<{ email: string }>("DELETE FROM invites WHERE id = $1 AND org_id = $2 AND accepted_at IS NULL RETURNING email", [req.params.id, s.org.id]);
+    if (rows[0]) await audit(s.org.id, s.user.email, "invite-cancelled", { email: rows[0].email });
+    return redirect("/people");
+  }));
+
+  r.post("/members/:id/role", guard("admin", async (req, s) => {
+    const role = form(req).get("role") as Role;
+    const target = req.params.id!;
+    if (!ROLES.includes(role) || target === s.user.id) return redirect("/people");
+    const cur = await db.query<{ role: Role }>("SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2", [s.org.id, target]);
+    if (!cur[0]) return redirect("/people");
+    if ((cur[0].role === "owner" || role === "owner") && s.role !== "owner") return redirect("/people?error=" + encodeURIComponent("Only an owner can make or change an owner."));
+    await db.query("UPDATE memberships SET role = $3, source = 'invite' WHERE org_id = $1 AND user_id = $2", [s.org.id, target, role]);
+    await audit(s.org.id, s.user.email, "role-changed", { user: target, from: cur[0].role, to: role });
+    return redirect("/people?done=" + encodeURIComponent("Role changed."));
+  }));
+
+  r.post("/members/:id/remove", guard("admin", async (req, s) => {
+    const target = req.params.id!;
+    if (target === s.user.id) return redirect("/people");
+    const cur = await db.query<{ role: Role; email: string }>("SELECT m.role, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 AND m.user_id = $2", [s.org.id, target]);
+    if (!cur[0]) return redirect("/people");
+    if (cur[0].role === "owner" && s.role !== "owner") return redirect("/people?error=" + encodeURIComponent("Only an owner can remove an owner."));
+    await db.tx(async (t) => {
+      await t.query("DELETE FROM memberships WHERE org_id = $1 AND user_id = $2", [s.org.id, target]);
+      // Their machines stop being trusted: they can't check in or send records any more.
+      await t.query("UPDATE machines SET revoked_at = now() WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL", [s.org.id, target]);
+      await t.query("DELETE FROM sessions WHERE user_id = $1 AND org_id = $2", [target, s.org.id]);
+    });
+    await audit(s.org.id, s.user.email, "member-removed", { user: target, email: cur[0].email });
+    return redirect("/people?done=" + encodeURIComponent(`Removed ${cur[0].email}, and stopped trusting their machines.`));
+  }));
+
+  // --- Joining from an invitation ---
+  r.get("/join/:token", async (req) => {
+    const s = await session(req);
+    if (!s) return redirect(`/signin?next=${encodeURIComponent(req.path)}`);
+    const inv = (await db.query<{ id: string; org_id: string; email: string; role: Role; org_name: string; settings: unknown; slug: string }>(
+      `SELECT i.id, i.org_id, i.email, i.role, o.name AS org_name, o.settings, o.slug FROM invites i JOIN organizations o ON o.id = i.org_id
+        WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()`,
+      [sha256(req.params.token!)],
+    ))[0];
+    if (!inv) return page(layout(frame(s, "Invitation"), html`<h1>This invitation can't be used</h1><p class="lede">It was already used, cancelled, or it expired. Ask whoever invited you for a new one.</p>`), 410);
+    // The invitation is for one address: if the sign-in vouches for an address, it has to be that one.
+    const who = s.signin;
+    const org = orgOf({ id: inv.org_id, name: inv.org_name, slug: inv.slug, settings: inv.settings });
+    const vouched = who ? trustedEmail(who, org) : null;
+    if (vouched && vouched !== inv.email.toLowerCase()) {
+      return page(layout(frame(s, "Invitation"), html`<h1>This invitation is for someone else</h1><p class="lede">It was sent to ${inv.email}, but you're signed in as ${vouched}. Sign out, then open the link again and sign in with ${inv.email}.</p>`), 403);
+    }
+    await db.tx(async (t) => {
+      await t.query("UPDATE invites SET accepted_at = now(), accepted_by = $2 WHERE id = $1", [inv.id, s.user.id]);
+      await t.query("INSERT INTO memberships (org_id, user_id, role, source) VALUES ($1, $2, $3, 'invite') ON CONFLICT (org_id, user_id) DO NOTHING", [inv.org_id, s.user.id, inv.role]);
+      await t.query("UPDATE sessions SET org_id = $2 WHERE id_hash = $1", [s.idHash, inv.org_id]);
+    });
+    await audit(inv.org_id, s.user.email, "joined", { invite: inv.id, role: inv.role, verifiedBy: vouched ? "sign-in" : "invitation link" });
+    return redirect("/install?welcome=1");
+  });
+
+  // --- Enrolling with a company account, no invitation ---
+  r.get("/enroll/:slug", async (req) => {
+    const s = await session(req);
+    if (!s) return redirect(`/signin?next=${encodeURIComponent(req.path)}`);
+    const row = (await db.query<{ id: string; name: string; slug: string; settings: unknown }>("SELECT id, name, slug, settings FROM organizations WHERE slug = $1", [req.params.slug]))[0];
+    const org = row ? orgOf(row) : null;
+    if (!org || !org.settings.selfEnroll) return page(layout(frame(s, "Enrol"), html`<h1>This company doesn't take enrolment here</h1><p class="lede">Ask your admin for an invitation instead.</p>`), 404);
+    const who = s.signin;
+    if (!who) return redirect(`/signin?next=${encodeURIComponent(req.path)}`);
+    const ok =
+      (who.provider === "google" && !!who.workspaceDomain && org.settings.domains.includes(who.workspaceDomain.toLowerCase())) ||
+      (who.provider === "microsoft" && !!org.settings.entraTenant && who.tenant === org.settings.entraTenant);
+    if (!ok) {
+      return page(layout(frame(s, "Enrol"), html`<h1>Use your ${org.name} account</h1><p class="lede">You signed in with ${who.email}, which isn't one of ${org.name}'s company accounts. Sign out, and sign in with your work account.</p>`), 403);
+    }
+    const role = (who.provider === "microsoft" ? roleFromGroups(org.settings, who.groups) : null) ?? "member";
+    await db.query("INSERT INTO memberships (org_id, user_id, role, source) VALUES ($1, $2, $3, 'sso') ON CONFLICT (org_id, user_id) DO NOTHING", [org.id, s.user.id, role]);
+    await db.query("UPDATE sessions SET org_id = $2 WHERE id_hash = $1", [s.idHash, org.id]);
+    await audit(org.id, s.user.email, "enrolled-with-company-account", { provider: who.provider, role });
+    return redirect("/install?welcome=1");
+  });
+
+  // --- Installing Urd on a machine ---
+  r.get("/install", guard("member", async (req, s) => {
+    return page(
+      layout(
+        frame(s, "Add a machine"),
+        html`<div class="head"><div><h1>Add a machine</h1><p class="lede">Install Urd on your computer and join it to ${s.org.name}. Do this on each computer you use AI agents on.</p></div></div>
+        ${req.query.get("welcome") ? notice("ok", `Welcome to ${s.org.name}.`) : ""}
+        <ol class="steps card">
+          <li><b>Install Urd.</b> On a Mac with Homebrew: <pre class="cmd">brew install TobiZtark/urd/urd</pre> Or follow the steps for your system in Urd's README.</li>
+          <li><b>Join this company.</b> Get a one-time command for this machine. It works once, for 24 hours.
+            <form method="post" action="/install/token" style="margin-top:10px"><button class="btn go" type="submit">Get the command</button></form></li>
+        </ol>`,
+      ),
+    );
+  }));
+
+  r.post("/install/token", guard("member", async (_req, s) => {
+    const token = `urd_enroll_${randomToken()}`;
+    await db.query("INSERT INTO enroll_tokens (token_hash, org_id, user_id, expires_at) VALUES ($1, $2, $3, now() + interval '24 hours')", [sha256(token), s.org.id, s.user.id]);
+    await audit(s.org.id, s.user.email, "enrol-command-made");
+    return page(
+      layout(
+        frame(s, "Add a machine"),
+        html`<div class="head"><div><h1>Run this on the machine</h1><p class="lede">It joins the machine to ${s.org.name} as yours. It works once, within 24 hours, and won't be shown again.</p></div></div>
+        <pre class="cmd">sudo urd enroll ${cfg.publicUrl} ${token}</pre>
+        <p class="lede">Then the machine appears under <a href="/machines">Machines</a> within a minute.</p>`,
+      ),
+    );
+  }));
+
+  // --- Machines ---
+  r.get("/machines", guard("member", async (req, s) => {
+    const mine = s.role === "member";
+    const rows = await db.query<{ id: string; hostname: string; os: string; urd_version: string; last_seen: string | null; enrolled_at: string; revoked_at: string | null; status: Record<string, unknown>; email: string | null }>(
+      `SELECT m.id, m.hostname, m.os, m.urd_version, m.last_seen, m.enrolled_at, m.revoked_at, m.status, u.email
+         FROM machines m LEFT JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 ${mine ? "AND m.user_id = $2" : ""}
+        ORDER BY m.revoked_at IS NOT NULL, m.last_seen DESC NULLS LAST`,
+      mine ? [s.org.id, s.user.id] : [s.org.id],
+    );
+    const health = (m: (typeof rows)[number]) => {
+      if (m.revoked_at) return html`<span class="pill off">Removed</span>`;
+      if (!m.last_seen) return html`<span class="pill warn">Not checked in yet</span>`;
+      const quiet = Date.now() - new Date(m.last_seen).getTime() > 15 * 60_000;
+      if (quiet) return html`<span class="pill warn">Quiet</span>`;
+      if (m.status.daemon === false) return html`<span class="pill bad">Urd not running</span>`;
+      return html`<span class="pill ok">Fine</span>`;
+    };
+    return page(
+      layout(
+        frame(s, "Machines", "/machines"),
+        html`<div class="head"><div><h1>Machines</h1><p class="lede">${mine ? "Your machines running Urd." : `Every machine running Urd in ${s.org.name}.`}</p></div><a class="btn go" href="/install">Add a machine</a></div>
+        ${notice("ok", req.query.get("done"))}
+        <table><thead><tr><th>Machine</th><th>Health</th><th>Last seen</th><th>Urd</th>${mine ? "" : html`<th>Person</th>`}<th></th></tr></thead><tbody>
+          ${rows.length
+            ? rows.map((m) => html`<tr>
+              <td>${m.hostname}<small>${m.os}</small></td>
+              <td>${health(m)}${statusLine(m.status)}</td>
+              <td>${when(m.last_seen)}</td>
+              <td>${m.urd_version || "?"}</td>
+              ${mine ? "" : html`<td>${m.email ?? "?"}</td>`}
+              <td>${!m.revoked_at && atLeast(s.role, "admin") ? html`<form class="inline" method="post" action="/machines/${m.id}/revoke"><button class="btn small danger" type="submit">Remove</button></form>` : ""}</td></tr>`)
+            : html`<tr><td colspan="6" class="empty">No machines yet. <a href="/install">Add the first one</a>.</td></tr>`}
+        </tbody></table>`,
+      ),
+    );
+  }));
+
+  r.post("/machines/:id/revoke", guard("admin", async (req, s) => {
+    const rows = await db.query<{ hostname: string }>("UPDATE machines SET revoked_at = now() WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL RETURNING hostname", [req.params.id, s.org.id]);
+    if (rows[0]) await audit(s.org.id, s.user.email, "machine-removed", { machine: req.params.id, hostname: rows[0].hostname });
+    return redirect("/machines?done=" + encodeURIComponent(rows[0] ? `Removed ${rows[0].hostname}. It can't check in or send records any more.` : "Already removed."));
+  }));
+
+  // --- Settings: enrolment and Entra ---
+  r.get("/settings", guard("admin", async (req, s) => {
+    const st = s.org.settings;
+    return page(
+      layout(
+        frame(s, "Settings", "/settings"),
+        html`<div class="head"><div><h1>Settings</h1><p class="lede">How people join ${s.org.name} and install Urd.</p></div></div>
+        ${notice("ok", req.query.get("done"))}${notice("bad", req.query.get("error"))}
+        <form class="stack" method="post" action="/settings">
+          <div class="card stack">
+            <h2>Enrolment with company accounts</h2>
+            <label class="check"><input type="checkbox" name="selfEnroll" ${st.selfEnroll ? "checked" : ""}> <span>Let people join with their company Google or Microsoft account, without an invitation<span class="hint">They join as members, or with the role their Microsoft groups give them below.</span></span></label>
+            <p>Enrolment link to share: <a href="/enroll/${s.org.slug}">${cfg.publicUrl}/enroll/${s.org.slug}</a></p>
+            <label>Google Workspace domains<span class="hint">Accounts in these domains may join, for example example.com. One per line.</span>
+              <textarea name="domains" rows="3">${st.domains.join("\n")}</textarea></label>
+          </div>
+          <div class="card stack">
+            <h2>Microsoft Entra ID (Active Directory)</h2>
+            <label>Your company's tenant ID<span class="hint">In the Entra admin centre, under Overview. Only accounts from this tenant may join with Microsoft.</span>
+              <input type="text" name="entraTenant" value="${st.entraTenant ?? ""}" pattern="[0-9a-fA-F-]{36}" placeholder="00000000-0000-0000-0000-000000000000"></label>
+            <label>Roles from Entra groups<span class="hint">One per line: a group's object ID, then the role. For example: 3f2a…c9 approver. Groups have to be included in sign-in tokens (Token configuration → Add groups claim).</span>
+              <textarea name="groupRoles" rows="4">${st.groupRoles.map((g) => `${g.group} ${g.role}`).join("\n")}</textarea></label>
+          </div>
+          <button class="btn go" type="submit">Save</button>
+        </form>`,
+      ),
+    );
+  }));
+
+  r.post("/settings", guard("admin", async (req, s) => {
+    const f = form(req);
+    const domains = (f.get("domains") ?? "").split(/[\s,]+/).map((d) => d.trim().toLowerCase()).filter(Boolean);
+    if (domains.some((d) => !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(d))) return redirect("/settings?error=" + encodeURIComponent("Domains look like example.com: no @, no https://."));
+    const tenant = (f.get("entraTenant") ?? "").trim().toLowerCase() || null;
+    if (tenant && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(tenant)) return redirect("/settings?error=" + encodeURIComponent("The tenant ID is 36 characters, like 00000000-0000-0000-0000-000000000000."));
+    const groupRoles: OrgSettings["groupRoles"] = [];
+    for (const line of (f.get("groupRoles") ?? "").split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const [group, role] = line.split(/\s+/);
+      if (!group || !role || !ROLES.includes(role as Role) || role === "owner") return redirect("/settings?error=" + encodeURIComponent(`"${line}": write a group ID, a space, then admin, approver, viewer or member.`));
+      groupRoles.push({ group, role: role as Role });
+    }
+    const settings: OrgSettings = { domains, entraTenant: tenant, selfEnroll: f.get("selfEnroll") === "on", groupRoles };
+    await db.query("UPDATE organizations SET settings = $2 WHERE id = $1", [s.org.id, JSON.stringify(settings)]);
+    await audit(s.org.id, s.user.email, "settings-changed", settings as unknown as Record<string, unknown>);
+    return redirect("/settings?done=Saved.");
+  }));
+
+  // --- Activity log ---
+  r.get("/audit", guard("admin", async (_req, s) => {
+    const rows = await db.query<{ at: string; actor: string; action: string; detail: Record<string, unknown> }>("SELECT at, actor, action, detail FROM audit WHERE org_id = $1 ORDER BY id DESC LIMIT 200", [s.org.id]);
+    return page(
+      layout(
+        frame(s, "Activity", "/audit"),
+        html`<div class="head"><div><h1>Activity</h1><p class="lede">Every change made in ${s.org.name}'s control centre, newest first.</p></div></div>
+        <table><thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead><tbody>
+        ${rows.map((a) => html`<tr><td>${when(a.at)}<small>${new Date(a.at).toISOString()}</small></td><td>${a.actor}</td><td>${a.action.replace(/-/g, " ")}<small>${Object.entries(a.detail).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ")}</small></td></tr>`)}
+        </tbody></table>`,
+      ),
+    );
+  }));
+
+  // --- The machines' side ---
+  machineApi(r, db, cfg, { audit });
+
+  return { router: r };
+}
+
+function statusLine(st: Record<string, unknown>) {
+  const parts: string[] = [];
+  if (typeof st.agents === "number") parts.push(`${st.agents} agent${st.agents === 1 ? "" : "s"} connected`);
+  if (typeof st.unchecked === "number" && st.unchecked > 0) parts.push(`${st.unchecked} running without Urd`);
+  if (st.frozen === true) parts.push("agents stopped");
+  return parts.length ? html`<small>${parts.join(" · ")}</small>` : "";
+}

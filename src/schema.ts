@@ -1,0 +1,122 @@
+/**
+ * The database schema, as numbered steps. Each runs once, in order, and the number reached is
+ * stored, so upgrading a control centre (hosted or a company's own) is just starting the new version.
+ */
+import type { Db } from "./db.js";
+
+const STEPS: string[] = [
+  // 1: companies, people, sign-in, enrolment, machines, audit
+  `
+  CREATE TABLE organizations (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    slug text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    -- domains, Entra tenant, self-enrolment, group-to-role mapping
+    settings jsonb NOT NULL DEFAULT '{}'
+  );
+  CREATE TABLE users (
+    id text PRIMARY KEY,
+    email text NOT NULL,
+    name text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX users_email ON users (lower(email));
+  -- A sign-in account. Matched by the provider's stable id, never by email alone.
+  CREATE TABLE identities (
+    provider text NOT NULL,
+    tenant text NOT NULL DEFAULT '',
+    subject text NOT NULL,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, tenant, subject)
+  );
+  CREATE TABLE memberships (
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('owner', 'admin', 'approver', 'viewer', 'member')),
+    source text NOT NULL DEFAULT 'invite',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, user_id)
+  );
+  CREATE TABLE sessions (
+    id_hash text PRIMARY KEY,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    org_id text REFERENCES organizations(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    -- How they signed in (tenant, Workspace domain, groups), for joining and enrolling
+    signin jsonb
+  );
+  CREATE TABLE login_states (
+    state text PRIMARY KEY,
+    provider text NOT NULL,
+    verifier text NOT NULL,
+    nonce text NOT NULL,
+    next text NOT NULL DEFAULT '/',
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE invites (
+    id text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    role text NOT NULL,
+    token_hash text NOT NULL UNIQUE,
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    accepted_at timestamptz,
+    accepted_by text
+  );
+  CREATE TABLE enroll_tokens (
+    token_hash text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz,
+    machine_id text
+  );
+  CREATE TABLE machines (
+    id text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id text REFERENCES users(id) ON DELETE SET NULL,
+    hostname text NOT NULL,
+    os text NOT NULL DEFAULT '',
+    urd_version text NOT NULL DEFAULT '',
+    public_key text NOT NULL,
+    enrolled_at timestamptz NOT NULL DEFAULT now(),
+    last_seen timestamptz,
+    status jsonb NOT NULL DEFAULT '{}',
+    revoked_at timestamptz,
+    -- The time on its last signed request: each must be later, so none can be replayed
+    last_signed bigint NOT NULL DEFAULT 0
+  );
+  CREATE INDEX machines_org ON machines (org_id);
+  CREATE TABLE audit (
+    id bigserial PRIMARY KEY,
+    org_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    at timestamptz NOT NULL DEFAULT now(),
+    actor text NOT NULL,
+    action text NOT NULL,
+    detail jsonb NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX audit_org ON audit (org_id, id DESC);
+  `,
+];
+
+export async function migrate(db: Db): Promise<number> {
+  await db.exec("CREATE TABLE IF NOT EXISTS schema_version (version integer NOT NULL)");
+  const rows = await db.query<{ version: number }>("SELECT version FROM schema_version");
+  let at = rows[0]?.version ?? 0;
+  if (!rows.length) await db.query("INSERT INTO schema_version (version) VALUES (0)");
+  for (let i = at; i < STEPS.length; i++) {
+    await db.tx(async (t) => {
+      await t.exec(STEPS[i]!);
+      await t.query("UPDATE schema_version SET version = $1", [i + 1]);
+    });
+    at = i + 1;
+  }
+  return at;
+}
